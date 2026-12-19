@@ -834,7 +834,15 @@ def render_page(args):
             return ''.join(ch for ch in str(value).casefold() if ch.isalnum())
         same_text = _plain(group['text']) == _plain(group['translation'])
         is_title_logo = is_decorative_title_logo(reference, b, surface)
-        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text or is_title_logo:
+        src_stripped = str(group.get('text') or '').strip()
+        is_artwork_noise = (
+            surface.get('surface_type') == 'ARTWORK_TEXT'
+            and len(src_stripped) <= 2
+            and src_stripped.isalpha()
+            and src_stripped.islower()
+            and min(int(b.get('width', 0)), int(b.get('height', 0))) >= 90
+        )
+        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text or is_title_logo or is_artwork_noise:
             x,y,w,h=(int(b[k]) for k in ('x','y','width','height'))
             restore_source_group(output,reference,group,promo_regions,[g['bbox'] for g in groups if g['id']!=group['id']])
             results.append({'id':group['id'],'bbox':b,'status':'PRESERVED','reason':
@@ -963,7 +971,7 @@ def render_page(args):
         ))
         alignment='left' if is_system_window else profile_info.get('alignment', 'center')
         comic_text = sanitize_for_font(group['translation'], selected_font)
-        if not is_system_window and (surface.get('surface_type') != 'CHAT_UI' or profile_kind == 'shout_dark') and profile_info.get('case_mode') == 'upper':
+        if not is_system_window and (surface.get('surface_type') != 'CHAT_UI' or mask_is_enclosed or profile_kind == 'shout_dark') and profile_info.get('case_mode') == 'upper':
             comic_text = comic_text.upper()
         if is_system_window:
             selected_font=Path(args.font_dialogue or args.font)
@@ -999,9 +1007,16 @@ def render_page(args):
                     mask = _apply_panel_border_barrier(cleaned_reference, bounds, mask, (raw_cx, raw_cy))
                     page_safe_mask = mask
                 _d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-                _cy, _cx = np.unravel_index(int(np.argmax(_d)), _d.shape)
-                bubble_center = (float(_cx), float(_cy))
-                anchor_center = (0.55 * bubble_center[0] + 0.45 * raw_cx, 0.55 * bubble_center[1] + 0.45 * raw_cy)
+                _dmax = float(_d.max())
+                if _dmax > 0:
+                    _py, _px = np.nonzero(_d >= _dmax * 0.88)
+                    bubble_center = (float(_px.mean()), float(_py.mean()))
+                else:
+                    _ys, _xs = np.nonzero(mask > 0)
+                    bubble_center = (float(_xs.mean()), float(_ys.mean()))
+                # Center strictly on the true interior center so rectangular caption boxes
+                # ("TANTE WARUNG?", "TIPE YANG TETAP...") and ovals never drift off-center!
+                anchor_center = bubble_center
             else:
                 mask = _apply_panel_border_barrier(cleaned_reference, bounds, mask, anchor_center)
                 page_safe_mask = mask

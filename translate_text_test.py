@@ -687,6 +687,11 @@ async def main() -> int:
             group["translation"], chapter_block.get("address_used")
         )
         group["translation"] = re.sub(r"\\([*_~`\[\]])", r"\1", str(group["translation"]))
+        # Fix common broken Indonesian clitic spacing & obvious LLM typos
+        group["translation"] = re.sub(r"\b([Dd]antian|[Kk]epala|[Tt]angan|[Mm]ata|[Hh]ati|[Bb]aju)\s+(ku|mu|nya)\b", r"\1\2", group["translation"])
+        group["translation"] = re.sub(r"\b([Kk]u)\s+(kumpulkan|pakai|beli|ambil|lihat|bawa|tahu|kira|harap|rasa|lakukan)\b", r"\1\2", group["translation"])
+        group["translation"] = re.sub(r"\bberani-nyanya\b", "berani-beraninya", group["translation"], flags=re.I)
+        group["translation"] = re.sub(r"\bngangge\b", "nganggep", group["translation"], flags=re.I)
 
     result = {
         "provider": args.provider,

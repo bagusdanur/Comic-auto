@@ -132,7 +132,16 @@ def source_typography(reference, cleaned, box, semantic_style="dialogue"):
 
 
 def classify_comic_font_profile(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=False):
-    """Choose authentic comic/webtoon font family, variant, and casing from RAW evidence."""
+    """Disciplined 6-category comic font routing matching RAW visual roles cleanly.
+
+    Categories:
+      1. dialogue (white speech bubbles) -> CC Wild Words Roman (uniform, never random bold/condensed!)
+      2. thought (inner monologue)       -> CC Wild Words Italic
+      3. shout (intense/spiky speech)    -> CC Wild Words Bold Italic (or Anton on black spiky impact)
+      4. narration_heavy (borderless)    -> BarlowCondensed-ExtraBold (or Anton on short chapter captions)
+      5. handwritten / sfx_casual        -> PatrickHand-Regular (mixed-case side comments & light SFX)
+      6. ui / tl_note                    -> Barlow-Medium / Barlow-Bold
+    """
     src_text = str(group.get('text') or '').strip()
     semantic = str(group.get('style') or typography.get('semantic_style') or 'dialogue').lower()
     surface_type = str(surface.get('surface_type') or 'BUBBLE_FLAT')
@@ -140,14 +149,12 @@ def classify_comic_font_profile(group, surface, typography, reference, cleaned_r
     bw, bh = int(b.get('width', 0)), int(b.get('height', 0))
     raw_h = float(typography.get('raw_glyph_height') or 0.0)
     bold_score = float(typography.get('raw_bold_score') or 0.0)
-    italic_score = float(typography.get('raw_italic_score') or 0.0)
     condensed_bold = bool(typography.get('raw_condensed_bold'))
 
     letters = [c for c in src_text if c.isalpha()]
     upper_ratio = (sum(c.isupper() for c in letters) / len(letters)) if letters else 1.0
     is_mixed_case = len(letters) >= 3 and upper_ratio < 0.55
 
-    # Local background luminance (detect dark spiky shout bubbles vs light bubbles)
     y0, y1 = max(0, int(b.get('y', 0))), min(cleaned_reference.shape[0], int(b.get('y', 0)) + bh)
     x0, x1 = max(0, int(b.get('x', 0))), min(cleaned_reference.shape[1], int(b.get('x', 0)) + bw)
     bg_crop = cleaned_reference[y0:y1, x0:x1]
@@ -184,36 +191,42 @@ def classify_comic_font_profile(group, surface, typography, reference, cleaned_r
             'alignment': 'left' if ('@' in src_text or 'TROLL' in src_text.upper() or 'CLOTHES' in src_text.upper()) else 'center',
         }
 
-    # 3) Dark spiky shout bubbles ("NOT MARRIED!", "NO BOYFRIEND...!") -> heavy impact display
+    # 3) Dark spiky shout bubbles ("NOT MARRIED!", "NO BOYFRIEND...!") -> bold impact
     if is_dark_bubble and semantic in {'shout', 'sfx', 'dialogue'} and not is_mixed_case:
         return {
-            'font_variant': 'display_impact' if (bold_score >= 2.2 or semantic == 'shout') else 'bold_italic',
+            'font_variant': 'display_impact',
             'style_source': 'DARK_SHOUT_IMPACT',
             'case_mode': 'upper',
             'profile': 'shout_dark',
             'alignment': 'center',
         }
 
-    # 4) Heavy condensed webtoon narration / chapter captions / "TO BE CONTINUED." / "※IMAGINATION"
-    if _CAPTION_IMPACT_RE.match(src_text) or (
+    # 4) Borderless heavy condensed narration / chapter captions ONLY
+    #    (Never promote ordinary dialogue speech bubbles into condensed narration!)
+    if _CAPTION_IMPACT_RE.match(src_text):
+        return {
+            'font_variant': 'display_impact',
+            'style_source': 'CHAPTER_CAPTION_IMPACT',
+            'case_mode': 'upper',
+            'profile': 'narration_heavy',
+            'alignment': 'center',
+        }
+    if (
         not has_enclosed_bubble
         and not is_mixed_case
-        and (
-            condensed_bold
-            or (semantic in {'narration', 'thought', 'dialogue'} and bold_score >= 2.45 and raw_h >= 24.0 and bw >= 220)
-        )
+        and semantic == 'narration'
+        and (condensed_bold or (bold_score >= 2.35 and raw_h >= 22.0 and bw >= 200))
     ):
-        short_impact = len(src_text.split()) <= 3 or bool(_CAPTION_IMPACT_RE.match(src_text))
         return {
-            'font_variant': 'display_impact' if short_impact else 'narration_heavy',
+            'font_variant': 'narration_heavy',
             'style_source': 'RAW_CONDENSED_NARRATION',
             'case_mode': 'upper',
             'profile': 'narration_heavy',
             'alignment': 'center',
         }
 
-    # 5) Casual handwritten mixed-case side comments ("You look so pretty today.", "Am I so cute...", "Watch out for the BO")
-    if is_mixed_case and semantic != 'sfx':
+    # 5) Casual handwritten mixed-case side comments outside bubbles
+    if is_mixed_case and semantic != 'sfx' and not has_enclosed_bubble:
         return {
             'font_variant': 'handwritten',
             'style_source': 'RAW_HANDWRITTEN_MIXED_CASE',
@@ -224,53 +237,38 @@ def classify_comic_font_profile(group, surface, typography, reference, cleaned_r
 
     # 6) SFX (Sound Effects)
     if semantic == 'sfx':
-        if is_mixed_case:
-            return {
-                'font_variant': 'sfx_casual',
-                'style_source': 'RAW_SFX_CASUAL',
-                'case_mode': 'preserve',
-                'profile': 'sfx',
-                'alignment': 'center',
-            }
         return {
-            'font_variant': 'sfx_impact',
-            'style_source': 'RAW_SFX_IMPACT',
-            'case_mode': 'upper',
+            'font_variant': 'handwritten' if is_mixed_case else 'bold_italic',
+            'style_source': 'RAW_SFX_CASUAL' if is_mixed_case else 'RAW_SFX_IMPACT',
+            'case_mode': 'preserve' if is_mixed_case else 'upper',
             'profile': 'sfx',
             'alignment': 'center',
         }
 
-    # 7) Thoughts / Inner monologue -> Italic!
+    # 7) Thoughts / Inner monologue -> ALWAYS Italic!
     if semantic == 'thought':
-        variant = 'bold_italic' if bold_score >= 2.55 else 'italic'
         return {
-            'font_variant': variant,
+            'font_variant': 'italic',
             'style_source': 'THOUGHT_ITALIC',
             'case_mode': 'upper',
             'profile': 'thought',
             'alignment': 'center',
         }
 
-    # 8) Shouts / Emphatic exclamations
+    # 8) Shouts / Strong exclamations -> ALWAYS Bold Italic!
     if semantic == 'shout':
-        if italic_score >= 0.16 or '!' in src_text or bold_score >= 2.4:
-            variant = 'bold_italic' if (italic_score >= 0.16 or '!!' in src_text or surface_type == 'TILTED_CARD') else 'bold'
-            return {
-                'font_variant': variant,
-                'style_source': 'SHOUT_EMPHASIS',
-                'case_mode': 'upper',
-                'profile': 'shout',
-                'alignment': 'center',
-            }
+        return {
+            'font_variant': 'bold_italic',
+            'style_source': 'SHOUT_BOLD_ITALIC',
+            'case_mode': 'upper',
+            'profile': 'shout',
+            'alignment': 'center',
+        }
 
-    # 9) Standard comic dialogue — respect measured raw bold/italic cues!
-    base_variant = str(typography.get('font_variant') or 'regular')
-    # Only promote ordinary dialogue to bold when raw strokes are clearly thick
-    if base_variant == 'bold' and bold_score < 2.35:
-        base_variant = 'regular'
+    # 9) Standard dialogue & box narration -> ALWAYS clean uniform CC Wild Words Roman!
     return {
-        'font_variant': base_variant,
-        'style_source': typography.get('style_source', 'raw_visual'),
+        'font_variant': 'regular',
+        'style_source': 'DIALOGUE_ROMAN_UNIFORM',
         'case_mode': 'upper',
         'profile': 'dialogue',
         'alignment': 'center',

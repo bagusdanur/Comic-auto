@@ -84,5 +84,16 @@ class ProTypesetUpgradeTests(unittest.TestCase):
         self.assertFalse(is_decorative_title_logo(plain, {'x': 90, 'y': 120, 'width': 450, 'height': 120}))
 
 
+    def test_touching_letters_ester_erased_in_flat_glyph_fill(self):
+        from remove_text_test import flat_glyph_fill_mask
+        img = np.full((120, 260, 3), 255, dtype=np.uint8)
+        # Wide touching letters (e.g. "ESTER" fused 90x28px) must still be erased
+        cv2.rectangle(img, (60, 45), (150, 73), (10, 10, 10), -1)
+        permitted = np.zeros((120, 260), dtype=np.uint8)
+        permitted[35:85, 45:170] = 255
+        mask = flat_glyph_fill_mask(img, permitted, [{'bbox': {'x': 55, 'y': 40, 'width': 110, 'height': 37}}])
+        self.assertGreater(int(mask[60, 105]), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

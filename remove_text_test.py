@@ -169,7 +169,7 @@ def flat_glyph_fill_mask(image: np.ndarray, permitted: np.ndarray,
     glyphs = np.zeros(crop.shape[:2], np.uint8)
     for index in range(1, count):
         left, top, width, height, area = (int(v) for v in stats[index][:5])
-        if area < 4 or height > line_height * 1.35 or width > height * 2.6:
+        if area < 4 or height > line_height * 1.35:
             continue
         points = cv2.findNonZero((labels == index).astype(np.uint8))
         if points is None:
@@ -177,13 +177,12 @@ def flat_glyph_fill_mask(image: np.ndarray, permitted: np.ndarray,
         _, (rect_w, rect_h), _ = cv2.minAreaRect(points)
         long_side, short_side = max(rect_w, rect_h), max(1.0, min(rect_w, rect_h))
         ratio = long_side / short_side
-        # Busur bubble itu panjang-dan-tipis. Pecahan huruf (apostrof 10x12,
-        # batang huruf 13x27) juga tipis, tapi pendek -- dulu ikut ditolak oleh
-        # batas rasio 3.0 sehingga tertinggal sebagai garis hitam di balon
-        # (Pyscho ch2 page-008 bubble-001: apostrof + 3 batang). Batas rasio
-        # hanya berlaku untuk komponen yang benar-benar panjang.
-        line_like = ratio > 3.0 and long_side >= max(40, round(line_height * 1.2))
-        if line_like or short_side > line_height * 1.1:
+        # Busur bubble itu panjang DAN tipis (ketebalan garis 2-8px). Huruf
+        # yang saling menempel (mis. "ESTER" 85x28px) punya short_side setinggi
+        # huruf (>= 30% line_height) sehingga tetap harus ikut terhapus.
+        thin_arc = short_side <= max(9.0, line_height * 0.28)
+        line_like = thin_arc and ratio > 3.0 and long_side >= max(40, round(line_height * 1.2))
+        if line_like or short_side > line_height * 1.15:
             continue
         glyphs[labels == index] = 255
     if not np.any(glyphs):

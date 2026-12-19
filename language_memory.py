@@ -1,32 +1,24 @@
 """Indonesian editorial policy and conservative terminology validation."""
 import re
 POLICY_VERSION='natural-id-v2'
-LANGUAGE_POLICY='''Use clear spoken Indonesian, not literal English syntax or ornate prose.
+LANGUAGE_POLICY='''Use ultra-natural spoken Indonesian comic dialogue (ala top Indonesian scanlation), NEVER stiff/textbook Indonesian or word-for-word English syntax.
+Match the genre and scene register cleanly:
+- Modern slice-of-life / romcom / school / everyday scenes: use lively, relaxed spoken Indonesian (aku/kamu, nggak, udah, kayaknya, aja, sih, kok, nih, dong, bikin, cepetan, beliin, maksain). NEVER use stiff textbook words like "apakah", "bukankah", "tampaknya", "karenanya", "merupakan", "untukmu", "membuat pengumuman", "mengapa", "dipahami" in casual scenes!
+  - Bad (stiff): "SECARA TEKNIS, BUKANKAH SEHARUSNYA AKU..." -> Good: "SEBENARNYA, BUKANNYA HARUSNYA AKU..."
+  - Bad (stiff): "AKU BELIKAN BAJU UNTUKMU." -> Good: "SINI AKU BELIIN BAJU."
+  - Bad (stiff): "KALAU SAJA MEREKA CEPATAN MEMBUAT PENGUMUMAN" -> Good: "COBA AJA MEREKA CEPETAN BIKIN PENGUMUMAN"
+- Action / murim / fantasy / historical scenes: keep punchy, natural spoken Indonesian with dramatic weight (aku/kau, tak/nggak, sialan, bajingan, siap/mengerti), NEVER awkward literal translations:
+  - Bad: "YA, DIPAHAMI." -> Good: "SIAP, MENGERTI." or "BAIK, PAHAM."
+  - Bad: "TAMPAKNYA OBATNYA AKHIRNYA MULAI BEKERJA." -> Good: "KAYAKNYA OBATNYA UDAH MULAI BEREAKSI."
+  - Bad: "APAKAH DANTIAN KU SUDAH HANCUR TOTAL?" -> Good: "APA DANTIANKU UDAH HANCUR TOTAL?!"
+  - Bad: "Mengkhianat? Apa maksudmu?" -> Good: "Khianat? Apa maksudmu?"
 Preserve actor, target, negation, comparison direction, cause and consequence.
-"These guys don't even compare to wyverns" means they are much weaker:
-"Mereka jauh lebih lemah daripada wyvern", not a reversed comparison.
-Understand idioms from neighboring dialogue. "Reach out" in contact information
-means "hubungi", not "raih". Examples are contextual, never blanket replacements.
-"Ignorant" about someone's experiences means not knowing/understanding: use
-"belum tahu" or "tidak paham" as context permits, not "picik" (narrow-minded)
-unless the source actually expresses narrow-mindedness. Preserve degree naturally.
-An occupational address such as "Master Merchant!" can be "Pak!" when it is an
-ordinary respectful address; do not invent a royal title or flatten a formal rank.
-Keep each speaker's established voice; do not switch aku/kamu to gue/lo or
-saya/Anda without contextual reason. Politeness depends on the relationship,
-not simply age. Avoid stiff filler, redundant phrases and unnecessary English.
-Keep ONE register inside a single sentence: never mix formal saya/Anda with
-colloquial nggak/bikin/udah, and never mix literary bukankah/sekiranya with
-colloquial bikin. Formal scene -> "TERSERAH ANDA! SAYA TIDAK PEDULI!",
-"Bukannya Anda sendiri yang membuat kegaduhan?"; casual scene -> "Terserah
-kamu! Aku nggak peduli!", "Bukannya kamu sendiri yang bikin ribut?".
-Do not force trendy slang into historical, fantasy, serious or formal scenes.
-Names, places and named skills follow canonical terminology. Ordinary jobs and
-objects can use familiar Indonesian. Approved terminology wins over style.
-Read interrupted bubbles as a sequence; preserve unfinished speech, emotion,
-jokes and plot facts. Never invent a speaker identity or fill missing context.
-Silently edit every line for naturalness, ambiguity and terminology before
-returning JSON. Shorten only without losing meaning. Output no editorial notes.'''
+NEVER leave ordinary English words untranslated inside Indonesian sentences (NEVER write "seems nya", "well", "actually", "literally").
+NEVER split Indonesian clitics from their stem: write "kukumpulkan" (not "ku kumpulkan"), "dantianku" (not "dantian ku"), "kupakai" (not "ku pakai"), "berani-beraninya" (not "berani-nyanya"), "nganggep" (not "ngangge").
+Keep ONE consistent register inside a single sentence and across a character's monologue.
+Names, places and named skills follow canonical terminology. Approved terminology wins over style.
+Read interrupted bubbles as a sequence; preserve unfinished speech, emotion, jokes and plot facts.
+Silently proofread every single line for typos, leftover English words, stiff wording, and natural spoken rhythm before returning JSON. Output no editorial notes.'''
 
 def restore_aliases(text, aliases):
     """Kembalikan varian istilah/nama ke bentuk kanonik dari memori.
