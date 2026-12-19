@@ -7,14 +7,14 @@ from source_typography import source_typography,select_font,italic_run_reconcili
 class SourceTypographyTests(unittest.TestCase):
     def setUp(self):
         self.args=SimpleNamespace(font='cc-roman',font_dialogue='cc-roman',font_narration='cc-roman',
-            font_thought='cc-italic',font_shout='cc-bold-italic',font_sfx='cc-bold-italic',font_chat='cc-roman')
+            font_thought='assets/fonts/wildwords/CC Wild Words Italic.ttf',font_shout='assets/fonts/wildwords/CC Wild Words Bold Italic.ttf',font_sfx='cc-bold-italic',font_chat='cc-roman')
 
-    def test_semantic_styles_render_with_one_regular_face(self):
+    def test_semantic_styles_use_variants(self):
         image=np.zeros((20,40,3),np.uint8);box={'x':0,'y':0,'width':40,'height':20}
         thought=source_typography(image,image,box,'thought')
         shout=source_typography(image,image,box,'shout')
-        self.assertEqual(select_font(self.args,thought),'cc-roman')
-        self.assertEqual(select_font(self.args,shout),'cc-roman')
+        self.assertEqual(select_font(self.args,thought),self.args.font_thought)
+        self.assertEqual(select_font(self.args,shout),self.args.font_shout)
 
     def test_dialogue_defaults_to_roman_when_visual_signal_is_empty(self):
         image=np.zeros((20,40,3),np.uint8);box={'x':0,'y':0,'width':40,'height':20}
@@ -26,9 +26,28 @@ class SourceTypographyTests(unittest.TestCase):
         style={'semantic_style':'shout','font_variant':'regular'}
         self.assertEqual(select_font(self.args,style),'cc-roman')
 
-    def test_bold_raw_signal_does_not_change_render_font(self):
+    def test_bold_raw_signal_selects_bold(self):
         style={'semantic_style':'shout','font_variant':'bold'}
+        self.assertIn('animeace2_bld',select_font(self.args,style))
+
+    def test_missing_variant_falls_back_with_reason(self):
+        self.args.font_thought='/missing/italic.ttf'
+        style={'font_variant':'italic'}
         self.assertEqual(select_font(self.args,style),'cc-roman')
+        self.assertEqual(style['font_fallback_reason'],'FONT_UNAVAILABLE')
+
+    def test_outline_does_not_increase_core_weight(self):
+        import cv2
+        clean=np.full((100,320,3),10,np.uint8)
+        scores=[]
+        for outline in (False,True):
+            raw=clean.copy()
+            if outline:cv2.putText(raw,'RAW TEXT',(12,65),cv2.FONT_HERSHEY_SIMPLEX,1.3,(255,255,255),9,cv2.LINE_AA)
+            cv2.putText(raw,'RAW TEXT',(12,65),cv2.FONT_HERSHEY_SIMPLEX,1.3,(90,10,100),2,cv2.LINE_AA)
+            scores.append(source_typography(raw,clean,{'x':5,'y':20,'width':300,'height':60})['raw_bold_score'])
+        self.assertLess(abs(scores[0]-scores[1]),.5)
+
+
     @staticmethod
     def _run(specs):
         """specs: (y, font_variant, raw_italic_score, semantic_style)"""

@@ -14,9 +14,110 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from source_text_color import source_text_color, harmonize_palette
-from source_typography import source_typography,select_font,italic_run_reconciliation
+import re
+import unicodedata
+from source_typography import source_typography,select_font,italic_run_reconciliation,classify_comic_font_profile
 from enclosed_bubble import enclosed_bubble_mask
 from outside_comment import comment_candidates
+from title_logo_guard import is_decorative_title_logo
+
+
+@lru_cache(maxsize=512)
+def _font_supports_char(font_path_str: str, ch: str) -> bool:
+    if not ch or ch.isspace() or ch.isalnum() or ch in ".,!?'\"-:()/&%@#":
+        return True
+    try:
+        font = ImageFont.truetype(font_path_str, 24)
+        notdef = bytes(font.getmask('￿'))
+        glyph = bytes(font.getmask(ch))
+        if not glyph:
+            return False
+        if notdef and glyph == notdef:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def sanitize_for_font(text: str, font_path) -> str:
+    """Strip markdown backslash escapes and replace glyphs unsupported by the chosen font."""
+    s = str(text or '')
+    s = re.sub(r'\\([*_~`\[\]])', r'\1', s)
+    s = s.translate(str.maketrans({
+        '\u2018': "'", '\u2019': "'", '\u201a': "'", '\u201b': "'",
+        '\u201c': '"', '\u201d': '"', '\u201e': '"', '\u201f': '"',
+        '\u2010': '-', '\u2011': '-', '\u2012': '-', '\u2013': '-', '\u2014': '-', '\u2212': '-',
+        '\u2026': '...', '\u00a0': ' ', '\u202f': ' ', '\u3000': ' ',
+    }))
+    fp = str(font_path)
+    out = []
+    for ch in s:
+        if ch in '\n\r\t' or (' ' <= ch <= '~'):
+            if ch == '~' and not _font_supports_char(fp, '~'):
+                out.append('...')
+            else:
+                out.append(ch)
+            continue
+        if _font_supports_char(fp, ch):
+            out.append(ch)
+            continue
+        if ch in ('\u00b7', '\u2022', '\u2219', '\u30fb'):
+            out.append(' - ')
+        elif ch == '\u203b':
+            out.append('*')
+        else:
+            decomposed = unicodedata.normalize('NFKD', ch)
+            asc = ''.join(c for c in decomposed if ' ' <= c <= '~' and not unicodedata.combining(c))
+            out.append(asc if asc else ' ')
+    lines = []
+    for line in ''.join(out).splitlines():
+        cleaned = ' '.join(line.split())
+        cleaned = re.sub(r'\s+([,.;:!?])', r'\1', cleaned)
+        if cleaned:
+            lines.append(cleaned)
+    return '\n'.join(lines)
+
+
+def _apply_panel_border_barrier(cleaned_reference: np.ndarray, bounds, mask: np.ndarray, anchor_xy) -> np.ndarray:
+    """Prevent non-enclosed text (UI, narration, tilted cards) from crossing dark panel borders."""
+    x1, y1, x2, y2 = (int(v) for v in bounds)
+    region = cleaned_reference[y1:y2, x1:x2]
+    if region.size == 0 or mask.shape != region.shape[:2]:
+        return mask
+    h, w = mask.shape
+    if h < 12 or w < 12:
+        return mask
+    gray = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY)
+    dark = (gray < 75).astype(np.uint8)
+    h_len = max(18, int(w * 0.30))
+    v_len = max(18, int(h * 0.30))
+    h_lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, h_len), np.uint8))
+    v_lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((v_len, 1), np.uint8))
+    barrier = cv2.dilate((h_lines | v_lines), np.ones((9, 9), np.uint8))
+    if not barrier.any():
+        return mask
+    cut = mask.copy()
+    cut[barrier > 0] = 0
+    if not cut.any():
+        return mask
+    ax = min(max(int(round(anchor_xy[0])), 0), w - 1)
+    ay = min(max(int(round(anchor_xy[1])), 0), h - 1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cut, 8)
+    if n <= 1:
+        return mask
+    lab = int(labels[ay, ax])
+    if lab == 0:
+        ys, xs = np.nonzero(cut > 0)
+        if not len(xs):
+            return mask
+        nearest = int(np.argmin((xs - ax) ** 2 + (ys - ay) ** 2))
+        lab = int(labels[ys[nearest], xs[nearest]])
+    if lab == 0:
+        return mask
+    kept = ((labels == lab).astype(np.uint8)) * 255
+    if int((kept > 0).sum()) < int((mask > 0).sum()) * 0.18:
+        return mask
+    return kept
 
 
 def _vertical_band_center(safe, prefer):
@@ -50,7 +151,7 @@ def _vertical_band_center(safe, prefer):
 
 
 def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen_fallback=False, anchor_center=None, alignment='center', _balance_probe=False):
-    text = text.translate(str.maketrans({'~':'...', '\u2019':"'", '\u2018':"'", '\u201c':'"', '\u201d':'"', '\u2014':'-', '\u2013':'-', '\u2026':'...'}))
+    text = sanitize_for_font(text, font_path)
     # Newlines supplied for system/skill windows are semantic separators, not
     # ordinary whitespace. Keep them as mandatory breaks while still wrapping
     # each section to the measured safe mask.
@@ -80,12 +181,19 @@ def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen
         return None
     height, width = mask.shape
     safe = mask.astype(bool)
+    safe_ys, safe_xs = np.nonzero(safe)
+    if not len(safe_xs):
+        return None
+    safe_w = float(safe_xs.max() - safe_xs.min() + 1)
+    safe_h = float(safe_ys.max() - safe_ys.min() + 1)
+    bubble_aspect = safe_w / max(1.0, safe_h)
+    dist_map = cv2.distanceTransform(safe.astype(np.uint8), cv2.DIST_L2, 5)
     center_x,center_y=anchor_center or (width/2,height/2)
     center_x=min(max(float(center_x),0),width)
     center_y=min(max(float(center_y),0),height)
     for size in range(maximum, minimum - 1, -1):
         font = ImageFont.truetype(str(font_path), size)
-        spacing = max(1, round(size * .05))
+        spacing = max(3, round(size * .14)) if safe_h >= 46 else max(1, round(size * .07))
         probe = ImageDraw.Draw(Image.new('L', (1, 1)))
 
         def measure_words(sequence, a, b):
@@ -111,9 +219,11 @@ def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen
                     rest = wrap(end)
                     if rest is None:
                         continue
-                    # Compare partitions across budgets without rewarding narrow columns.
+                    # Compare partitions across budgets without rewarding narrow columns,
+                    # while allowing balanced 2-3 line diamond/oval wrapping inside tall bubbles.
                     penalty = ((budget - measured) / max(1,budget)) ** 2 * width ** 2
-                    penalty += width ** 2 * .12
+                    line_cost = .055 if (bubble_aspect < 1.25 and len(sequence) >= 2) else .11
+                    penalty += width ** 2 * line_cost
                     if end==len(sequence) and end==start+1 and len(sequence)>3:
                         penalty += width ** 2 * .35
                     if end == start + 1 and len(sequence[start]) < 4 and len(sequence) > 3:
@@ -154,7 +264,15 @@ def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen
                     continue
                 if np.any(pixels & ~safe[y:y + ink.height, x:x + ink.width]):
                     continue
-                candidates.append((partition[0] + (abs(dx)+abs(dy))*width, {
+                block_aspect = w / max(1.0, float(h))
+                shape_penalty = 0.0
+                if bubble_aspect < 1.25 and len(words) >= 2 and block_aspect > bubble_aspect * 1.65 and w > safe_w * 0.68:
+                    shape_penalty += width ** 2 * 0.45 * min(3.0, (block_aspect / max(0.3, bubble_aspect)) - 1.3)
+                local_dt = dist_map[y:y + ink.height, x:x + ink.width]
+                min_clear = float(local_dt[pixels].min()) if pixels.any() else 0.0
+                clear_bonus = min(min_clear, 16.0) * width * 1.5
+                score = partition[0] + shape_penalty + (abs(dx) + abs(dy)) * width - clear_bonus
+                candidates.append((score, {
                     'font': font, 'font_size': size, 'wrapped': wrapped,
                     'spacing': spacing, 'origin': (x + 1 - bbox[0], y + 1 - bbox[1]),
                     'line_count': len(partition[1]), 'overflow_pixels': 0,
@@ -348,18 +466,17 @@ def recenter_fitted_block(fitted, mask, target=None):
     return fitted
 
 
-def fit_constrained_text(text, font_path, mask, stroke=0, anchor_center=None, alignment='center'):
+def fit_constrained_text(text, font_path, mask, stroke=0, anchor_center=None, alignment='center', min_floor=18, max_ceiling=21):
     """Last resort: readable floor, then a conservative syllable line break.
 
     Only split inside long alphabetic words, after a vowel and before a
     consonant-vowel syllable. Keep Indonesian consonant digraphs intact.
-    Never truncate text, expand the safe mask, or go below 18 pixels.
+    Never truncate text or expand the safe mask.
     """
-    fitted = fit_text_v5(text, font_path, mask, 18, 21, stroke, anchor_center=anchor_center, alignment=alignment)
+    fitted = fit_text_v5(text, font_path, mask, min_floor, max_ceiling, stroke, anchor_center=anchor_center, alignment=alignment)
     if fitted:
-        fitted['fallback_reason'] = 'CONSTRAINED_TEXT_18PX_FLOOR'
+        fitted['fallback_reason'] = f'CONSTRAINED_TEXT_{min_floor}PX_FLOOR'
         return fitted
-    import re
     vowels = 'aiueoAIUEO'
     candidates = []
     for match in re.finditer(r'[^\W\d_]{8,}', text):
@@ -372,7 +489,7 @@ def fit_constrained_text(text, font_path, mask, stroke=0, anchor_center=None, al
             if len(suffix) <= onset or suffix[onset] not in vowels:
                 continue
             split = match.start() + pos
-            candidate = fit_text_v5(text[:split] + '- ' + text[split:], font_path, mask, 18, 21, stroke, True, anchor_center, alignment)
+            candidate = fit_text_v5(text[:split] + '- ' + text[split:], font_path, mask, min_floor, max_ceiling, stroke, True, anchor_center, alignment)
             if candidate and '-\n' in candidate['wrapped']:
                 candidate['fallback_reason'] = 'CONSTRAINED_SYLLABLE_BREAK'
                 candidates.append(candidate)
@@ -415,7 +532,14 @@ def raw_glyph_style(reference, regions, strict=False):
         ink_pixels = crop[ink]
         if strict and float(np.std(ink_pixels.reshape(-1, 3), axis=0).max()) > 85:
             continue
-        colors.append(np.median(ink_pixels, axis=0))
+        ink_lums = ink_pixels.mean(axis=1)
+        if background_is_light:
+            core_thresh = float(np.percentile(ink_lums, 30))
+            core_pixels = ink_pixels[ink_lums <= core_thresh]
+        else:
+            core_thresh = float(np.percentile(ink_lums, 70))
+            core_pixels = ink_pixels[ink_lums >= core_thresh]
+        colors.append(np.median(core_pixels if len(core_pixels) else ink_pixels, axis=0))
         ys, xs = np.nonzero(ink)
         if len(ys) >= 80 and ys.std() >= 3:
             slopes.append(abs(float(np.polyfit(ys, xs, 1)[0])))
@@ -486,6 +610,24 @@ def source_surface_mask(reference, raw_box, surface, other_boxes):
             polygon_mask = np.zeros_like(mask)
             cv2.fillPoly(polygon_mask, [polygon], 255)
             mask &= polygon_mask
+    elif surface.get('surface_type') == 'TILTED_CARD' and (surface.get('safe_polygon') or surface.get('polygon')):
+        poly_pts = surface.get('safe_polygon') or surface.get('polygon')
+        polygon = np.round(np.array(poly_pts) - [x1, y1]).astype(np.int32)
+        polygon_mask = np.zeros_like(mask)
+        cv2.fillPoly(polygon_mask, [polygon], 255)
+        mask &= polygon_mask
+    elif (
+        abs(float(surface.get('angle_degrees') or 0.0)) > 5.0
+        and abs(abs(float(surface.get('angle_degrees') or 0.0)) - 90.0) > 5.0
+        and (surface.get('safe_polygon') or surface.get('polygon'))
+    ):
+        poly_pts = surface.get('safe_polygon') or surface.get('polygon')
+        polygon = np.round(np.array(poly_pts) - [x1, y1]).astype(np.int32)
+        polygon_mask = np.zeros_like(mask)
+        cv2.fillPoly(polygon_mask, [polygon], 255)
+        # Keep slanted text inside its QC-allowed polygon (+14px gutter < 24px QC limit).
+        polygon_mask = cv2.dilate(polygon_mask, np.ones((29, 29), np.uint8), iterations=1)
+        mask &= polygon_mask
     for box in other_boxes:
         bx, by, bw, bh = (int(box[k]) for k in ('x','y','width','height'))
         a,b,c,d = max(0,bx-x1-6), max(0,by-y1-6), min(x2-x1,bx+bw-x1+6), min(y2-y1,by+bh-y1+6)
@@ -691,12 +833,14 @@ def render_page(args):
         def _plain(value):
             return ''.join(ch for ch in str(value).casefold() if ch.isalnum())
         same_text = _plain(group['text']) == _plain(group['translation'])
-        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text:
+        is_title_logo = is_decorative_title_logo(reference, b, surface)
+        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text or is_title_logo:
             x,y,w,h=(int(b[k]) for k in ('x','y','width','height'))
             restore_source_group(output,reference,group,promo_regions,[g['bbox'] for g in groups if g['id']!=group['id']])
             results.append({'id':group['id'],'bbox':b,'status':'PRESERVED','reason':
-                            'CONFIRMED_SOURCE_PROMOTION' if cleaned.get('reason') == 'CONFIRMED_SOURCE_PROMOTION'
-                            else 'SOURCE_PRESERVED'})
+                            'DECORATIVE_TITLE_LOGO' if is_title_logo
+                            else ('CONFIRMED_SOURCE_PROMOTION' if cleaned.get('reason') == 'CONFIRMED_SOURCE_PROMOTION'
+                            else 'SOURCE_PRESERVED')})
             continue
         if cleaned.get('status') not in ('CLEANED','INPAINTED'):
             raise RuntimeError(f"V5 cleanup incomplete: {group['id']}")
@@ -712,110 +856,119 @@ def render_page(args):
             if caps(members[0])<.65 and all(caps(r)>.85 for r in members[1:]) and head['height']>1.4*np.median([r['height'] for r in body]) and head['y']+head['height']<=min(r['y'] for r in body):
                 x=min(r['x'] for r in body);y=min(r['y'] for r in body)
                 anchor=dict(x=x,y=y,width=max(r['x']+r['width'] for r in body)-x,height=max(r['y']+r['height'] for r in body)-y)
-        bounds,mask=source_surface_mask(reference,anchor,surface,[g['bbox'] for g in groups if g['id']!=group['id']])
+        other_boxes = [g['bbox'] for g in groups if g['id'] != group['id']]
+        enclosed_hit = enclosed_bubble_mask(reference, anchor, other_boxes)
+        if enclosed_hit is None:
+            enclosed_hit = enclosed_bubble_mask(cleaned_reference, anchor, other_boxes)
+        mask_is_enclosed = enclosed_hit is not None
+        if enclosed_hit is not None:
+            bounds, mask = enclosed_hit
+        else:
+            bounds, mask = source_surface_mask(reference, anchor, surface, other_boxes)
         if group.get('layout_constraint')=='raw_footprint':
             x,y,w,h=(int(b[k]) for k in ('x','y','width','height'))
             y+=int(group.get('layout_offset_y',0))
             bounds=(x,y,x+w,y+h)
             mask=np.full((h,w),255,np.uint8)
             mask=cv2.erode(mask,np.ones((5,5),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+            mask_is_enclosed = False
         flat=surface.get('surface_type')=='BUBBLE_FLAT'
-        # Source-relative scale, bounded for consistent readability. The old
-        # 4% page-width target stopped at 32 px on standard 800 px webtoons,
-        # leaving visibly unused balloon space. Use the RAW line footprint as
-        # an additional signal while retaining the strict geometry fit.
+        typography=dict(page_typography.get(group["id"]) or source_typography(reference,cleaned_reference,b,group.get('style','dialogue')))
+        profile_info = classify_comic_font_profile(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=mask_is_enclosed)
+        profile_kind = profile_info['profile']
+        typography = {
+            **typography,
+            'font_variant': profile_info['font_variant'],
+            'style_source': profile_info['style_source'],
+            'font_profile': profile_kind,
+        }
+        selected_font=select_font(args,typography)
+
+        # Raw-proportional target font size matching actual RAW glyph/line scale
         raw_line_height=(float(np.median([r['bbox']['height'] for r in members])) if members
                          else float(b['height'])/max(1,len(group.get('source_region_ids',[]))))
-        preferred=min(args.max_font_size,max(28,round(output.width*.045),round(raw_line_height*.42)))
-        # Narration over artwork needs only a clean keyline. Using the same
-        # 2 px outline as SFX/shouts makes Anime Ace counters and corners look
-        # swollen, especially on smaller captions.
-        stroke=0 if flat else (1 if group.get('style')=='narration' else 2)
+        raw_cap_h = float(typography.get('raw_glyph_height') or 0.0)
+        if raw_cap_h < 8.0:
+            raw_cap_h = raw_line_height * 0.68
+        cap_ratio = (
+            0.58 if profile_info['font_variant'] == 'handwritten'
+            else (0.78 if profile_info['font_variant'] in ('narration_heavy', 'display_impact') else 0.72)
+        )
+        measured_pt = round(raw_cap_h / cap_ratio)
+        if profile_kind == 'tl_note':
+            preferred = min(20, max(13, measured_pt))
+        elif profile_kind == 'ui':
+            preferred = min(34, max(15, measured_pt))
+        elif profile_kind == 'handwritten':
+            preferred = min(38, max(24, round(measured_pt * 1.12)))
+        elif profile_kind in ('narration_heavy', 'shout_dark'):
+            preferred = min(args.max_font_size, max(28, min(52, round(measured_pt * 1.05))))
+        elif profile_kind == 'sfx':
+            preferred = min(args.max_font_size, max(24, min(54, round(measured_pt * 1.08))))
+        else:
+            base_pt = round(output.width * 0.043)
+            preferred = min(args.max_font_size, max(22, min(42, max(measured_pt, min(base_pt, round(raw_line_height * 0.78))))))
+
         style=dict(page_styles[group["id"]])
         color=style['color']
         raw_crop=cleaned_reference[max(0,int(b['y'])):int(b['y']+b['height']),max(0,int(b['x'])):int(b['x']+b['width'])]
-        if raw_crop.size and float(np.median(raw_crop))>190 and style.get('color_source')=='RAW_GLYPH_COLOR' and np.mean(color)>170:
+        bg_med_rgb = np.median(raw_crop.reshape(-1, 3), axis=0) if raw_crop.size else np.array([255.0, 255.0, 255.0])
+        bg_med_lum = float(bg_med_rgb.mean())
+        bg_var = float(np.var(raw_crop.mean(axis=2))) if raw_crop.size else 0.0
+        if raw_crop.size and bg_med_lum>190 and style.get('color_source')=='RAW_GLYPH_COLOR' and np.mean(color)>170:
             style['sampled_color']=style.get('sampled_color',color)
             factor=170/max(1,float(np.mean(color)))
             color=tuple(round(v*factor) for v in color);style['color']=color
             style['color_correction_reason']='PASTEL_CONTRAST_ON_LIGHT_SURFACE'
-        if style.get('outline_source')=='RAW_GLYPH_RING':
-            stroke=max(1,min(4 if sum(style.get('outline_color',(0,0,0)))>600 else 2,round(preferred*style['outline_width_ratio'])))
-        typography=dict(page_typography.get(group["id"]) or source_typography(reference,cleaned_reference,b,group.get('style','dialogue')))
-        # Warna & italic mengikuti huruf sumber. ARTWORK_TEXT hanya dipakai
-        # kalau tinta hurufnya jelas minoritas dan seragam.
+
         surface_kind = surface.get('surface_type') or 'BUBBLE_FLAT'
-        glyph_style = raw_glyph_style(reference, members,
-                                      strict=(surface_kind == 'ARTWORK_TEXT'))
-        if glyph_style:
-            # Hanya perbaiki warna yang kontrasnya lemah terhadap isi bubble.
-            # Kasus bug: huruf hitam di balon lavender tersampel abu-abu
-            # (page-004 bubble-005: 136 vs isi 200). Kalau warna lama sudah
-            # kontras (mis. putih di art gelap), jangan diubah.
-            fill_luminance = None
-            poly_fill = np.array(surface.get('safe_polygon') or [], dtype=np.int32)
-            if len(poly_fill) >= 3:
-                px0, py0 = poly_fill.min(axis=0)
-                px1, py1 = poly_fill.max(axis=0) + 1
-                fill_crop = cleaned_reference[max(0,int(py0)):int(py1), max(0,int(px0)):int(px1)]
-                if fill_crop.size:
-                    fill_mask = np.zeros(fill_crop.shape[:2], np.uint8)
-                    cv2.fillPoly(fill_mask, [poly_fill - [max(0,int(px0)), max(0,int(py0))]], 255)
-                    fill_pixels = fill_crop[fill_mask > 0]
-                    if fill_pixels.size:
-                        fill_luminance = float(np.median(fill_pixels.reshape(-1, 3).mean(axis=1)))
-            old_luminance = float(np.mean(style['color']))
-            use_sample = True
-            if fill_luminance is not None:
+        if style.get('color_source') not in ('RAW_DOMINANT_LIGHT_CORE', 'RAW_GLYPH_NEUTRAL_GRAY'):
+            glyph_style = raw_glyph_style(reference, members,
+                                          strict=(surface_kind == 'ARTWORK_TEXT'))
+            if glyph_style:
+                fill_luminance = bg_med_lum
+                old_luminance = float(np.mean(style['color']))
                 old_contrast = abs(old_luminance - fill_luminance)
                 new_contrast = abs(float(np.mean(glyph_style['color'])) - fill_luminance)
-                # Pilih kandidat dengan kontras lebih baik terhadap isi bubble;
-                # warna lama dipertahankan kalau sudah jelas lebih kontras.
-                use_sample = new_contrast > old_contrast + 10
-            if use_sample:
-                color = tuple(glyph_style['color'])
-                style['color'] = color
-                style['color_source'] = 'RAW_GLYPH_SAMPLE'
-                style['color_confidence'] = 1.0
-        # Lettering bersih: warna hasil sampling yang berwarna (hijau/biru) atau
-        # abu-abu pudar terlihat jelek & tidak konsisten antar balon. Untuk non-SFX
-        # snap ke hitam/putih kontras tinggi terhadap latar bersih setempat.
-        # SFX dibiarkan artistik. Hitam/putih murni yang sudah ada tidak diubah.
-        if group.get('style') != 'sfx':
-            cy0=max(0,int(b['y']));cy1=min(cleaned_reference.shape[0],int(b['y']+b['height']))
-            cx0=max(0,int(b['x']));cx1=min(cleaned_reference.shape[1],int(b['x']+b['width']))
-            bg_crop=cleaned_reference[cy0:cy1,cx0:cx1]
-            if bg_crop.size:
-                bg_lum=float(np.median(bg_crop.reshape(-1,3).mean(axis=1)))
-                cmean=float(np.mean(color));spread=float(max(color)-min(color))
-                if spread>40 or 40<cmean<215:
-                    snap=(0,0,0) if bg_lum>=128 else (255,255,255)
-                    color=snap;style['color']=snap
-                    style['color_source']='CLEAN_CONTRAST_SNAP'
-                    style['outline_color']=(255,255,255) if snap==(0,0,0) else (0,0,0)
-        # Kebijakan user: hanya font roman biasa. Italic DAN bold dimatikan.
-        if str(typography.get('font_variant') or 'regular').lower() != 'regular':
-            typography = {**typography, 'font_variant': 'regular',
-                          'style_source': 'ROMAN_ONLY', 'style_confidence': 1.0}
-        selected_font=select_font(args,typography)
-        system_markers=sum(bool(__import__('re').search(pattern,group.get('text',''),__import__('re').I)) for pattern in (
+                if new_contrast > old_contrast + 12:
+                    color = tuple(glyph_style['color'])
+                    style['color'] = color
+                    style['color_source'] = 'RAW_GLYPH_SAMPLE'
+                    style['color_confidence'] = 1.0
+
+        # Smart outline: follow raw ring; clean stroke=0 on flat/UI surfaces with clear contrast
+        color_contrast_lum = abs(float(np.mean(color)) - bg_med_lum)
+        color_contrast_rgb = float(np.linalg.norm(np.array(color, float) - bg_med_rgb))
+        is_clean_flat_bg = (bg_var < 650.0) and (
+            flat or surface_kind in ('BUBBLE_COLORED', 'CHAT_UI') or profile_kind in ('ui', 'tl_note', 'narration_heavy', 'shout_dark')
+        )
+        if style.get('outline_source')=='RAW_GLYPH_RING':
+            stroke=max(1,min(4 if sum(style.get('outline_color',(0,0,0)))>600 else 2,round(preferred*style['outline_width_ratio'])))
+        elif is_clean_flat_bg and (color_contrast_lum >= 40.0 or color_contrast_rgb >= 52.0):
+            stroke = 0
+        elif flat:
+            stroke = 0
+        elif profile_kind == 'handwritten':
+            stroke = 2 if surface_kind in ('ARTWORK_TEXT', 'TILTED_CARD') else 1
+        elif profile_kind == 'narration_heavy' and bg_var < 900.0:
+            stroke = 1
+        else:
+            stroke = 2
+
+        system_markers=sum(bool(re.search(pattern,group.get('text',''),re.I)) for pattern in (
             r'\bRANK\s*:',r'\bDESCRIPTION\s*:',r'\bMATERIAL\b',r'\bEQUIPMENT\b',r'\bSKILL\b'))
         is_system_window=(system_markers>=2 or bool(
-            __import__('re').match(r'\s*DESCRIPTION\s*:',group.get('text',''),__import__('re').I)
+            re.match(r'\s*DESCRIPTION\s*:',group.get('text',''),re.I)
             and '\n' in group.get('translation','')
         ))
-        alignment='left' if is_system_window else 'center'
-        # Lettering komik selalu kapital (sumbernya ALL CAPS). Teks sistem
-        # (RANK:/DESCRIPTION:) dan bubble chat dibiarkan apa adanya.
-        comic_text = group['translation']
-        if not is_system_window and surface.get('surface_type') != 'CHAT_UI':
+        alignment='left' if is_system_window else profile_info.get('alignment', 'center')
+        comic_text = sanitize_for_font(group['translation'], selected_font)
+        if not is_system_window and (surface.get('surface_type') != 'CHAT_UI' or profile_kind == 'shout_dark') and profile_info.get('case_mode') == 'upper':
             comic_text = comic_text.upper()
         if is_system_window:
             selected_font=Path(args.font_dialogue or args.font)
             typography={**typography,'font_variant':'regular','style_source':'SYSTEM_WINDOW','style_confidence':1.0}
-        if flat and sum(color)>600:
-            # Preserve white RAW fill without making it invisible on white
-            # balloons. Include the contrast outline in geometry fitting.
+        if flat and sum(color)>600 and bg_med_lum > 180:
             stroke=2
         is_tiny_sfx = group.get('style') == 'sfx' and b['width'] * b['height'] < 2600
         def source_anchor(current_bounds):
@@ -836,97 +989,30 @@ def render_page(args):
         # sehingga terjemahan dipaksa kecil dan mepet satu sisi balon. Untuk
         # balon datar, pakai interior polygon (inset) sebagai area fit.
         bubble_center=None
-        if not right_angle and str(surface.get('surface_type') or '').startswith('BUBBLE'):
-            poly_src=surface.get('safe_polygon')
-            if poly_src:
-                local_poly=np.zeros(mask.shape,np.uint8)
-                cv2.fillPoly(local_poly,[np.array(poly_src,dtype=np.int32)-[int(bounds[0]),int(bounds[1])]],255)
-                # Ambil hanya area yang warnanya sama dengan isi balon. Ini
-                # membuang gerigi/taji balon dan garis tepi, jadi teks tidak
-                # menabrak border (page-005 bubble-003 balon bertaji).
-                region=np.asarray(output)[int(bounds[1]):int(bounds[3]),int(bounds[0]):int(bounds[2])]
-                if region.size:
-                    inside=region[local_poly>0]
-                    if inside.size:
-                        fill=np.median(inside.reshape(-1,3),axis=0)
-                        distance=np.abs(region.astype(np.int16)-fill.astype(np.int16)).max(axis=2)
-                        fill_area=(((distance<=45)&(local_poly>0)).astype(np.uint8))*255
-                        fill_area=cv2.morphologyEx(fill_area,cv2.MORPH_CLOSE,np.ones((9,9),np.uint8))
-                        _rows,_cols=np.nonzero(fill_area)
-                        _pad=max(12,int(round(.075*min(float(np.ptp(_rows)),float(np.ptp(_cols)))))) if len(_rows) else 12
-                        fill_area=cv2.erode(fill_area,np.ones((_pad,_pad),np.uint8))
-                        if fill_area.any():
-                            # Balon bertaji: isi polygon masih mencakup ujung
-                            # gerigi, jadi teks bisa menabrak border. Pakai
-                            # persegi terbesar di dalam area isi.
-                            if polygon_is_irregular(poly_src):
-                                inner=largest_inscribed_rect(fill_area)
-                                if inner.any() and int((inner>0).sum()) >= .30*int((fill_area>0).sum()):
-                                    fill_area=inner
-                        if fill_area.any():
-                            # Ambil blob putih yang benar-benar berisi teks:
-                            # balon dipisahkan dari background halaman oleh
-                            # garis tepinya, jadi komponen terpisah.
-                            count,labels,stats,_=cv2.connectedComponentsWithStats(fill_area,8)
-                            best_label,best_overlap=0,-1
-                            footprint=(mask>0)
-                            for lab in range(1,count):
-                                overlap=int(((labels==lab)&footprint).sum())
-                                if overlap>best_overlap:
-                                    best_label,best_overlap=lab,overlap
-                            if best_label:
-                                fill_area=((labels==best_label).astype(np.uint8))*255
-                        if fill_area.any():
-                            _r,_c=np.nonzero(fill_area)
-                            bubble_center=(float((_c.min()+_c.max())/2.),float((_r.min()+_r.max())/2.))
-                        if fill_area.any():
-                            fill_count=int((fill_area>0).sum())
-                            mask_count=int((mask>0).sum())
-                            # Jangan pernah memperbesar area fit melewati bbox
-                            # teks asli: itu yang membuat teks menembus garis
-                            # balon. Cukup potong tepinya dengan area isi.
-                            blob=fill_area if fill_area.shape==mask.shape else cv2.resize(
-                                fill_area,(mask.shape[1],mask.shape[0]),interpolation=cv2.INTER_NEAREST)
-                            # Flood fill dari tengah blok teks: berhenti di garis
-                            # balon, jadi hasilnya persis interior balon walau
-                            # balon menempel background putih halaman.
-                            gray_local=cv2.cvtColor(region,cv2.COLOR_RGB2GRAY)
-                            light=(gray_local>=115).astype(np.uint8)
-                            seed=(int(np.median(np.nonzero(mask)[1])),int(np.median(np.nonzero(mask)[0])))
-                            filler=light.copy()
-                            ff_mask=np.zeros((filler.shape[0]+2,filler.shape[1]+2),np.uint8)
-                            cv2.floodFill(filler,ff_mask,seed,2)
-                            filled=(filler==2)
-                            filled_count=int(filled.sum())
-                            if .8*mask_count <= filled_count <= 6*mask_count:
-                                blob=(filled.astype(np.uint8))*255
-                            blob_count=int((blob>0).sum())
-                            if blob_count >= .40*mask_count:
-                                _r,_c=np.nonzero(blob)
-                                _pad=max(10,int(round(.06*min(float(np.ptp(_r)),float(np.ptp(_c))))))
-                                blob=cv2.erode(blob,np.ones((_pad,_pad),np.uint8))
-                                if blob.any():
-                                    mask=blob
-                                    page_safe_mask=mask
-                                    _d=cv2.distanceTransform(blob,cv2.DIST_L2,5)
-                                    _cy,_cx=np.unravel_index(int(np.argmax(_d)),_d.shape)
-                                    bubble_center=(float(_cx),float(_cy))
-        # Blok teks dipusatkan pada pusat lingkaran terbesar di dalam balon.
-        # Titik ini tahan terhadap ekor/asimetri balon, berbeda dengan pusat bbox.
-        if str(surface.get('surface_type') or '').startswith('BUBBLE') and mask.any():
-            # Posisi teks Inggris asli adalah acuan paling stabil: balon pada
-            # komik sudah ditata agar teks sumber di tengah. Pusat blob/DT bisa
-            # tertarik ekor atau area putih halaman.
-            raw_box=b
-            anchor_center=(float(raw_box['x']+raw_box['width']/2.)-float(bounds[0]),
-                           float(raw_box['y']+raw_box['height']/2.)-float(bounds[1]))
+        if not right_angle:
+            if mask_is_enclosed and mask.any():
+                raw_cx = float(b['x'] + b['width'] / 2.0) - float(bounds[0])
+                raw_cy = float(b['y'] + b['height'] / 2.0) - float(bounds[1])
+                # If a dark horizontal panel frame line slices across the top/bottom of a white bubble,
+                # keep text strictly on the raw text's side of that panel line.
+                if bg_med_lum >= 140.0:
+                    mask = _apply_panel_border_barrier(cleaned_reference, bounds, mask, (raw_cx, raw_cy))
+                    page_safe_mask = mask
+                _d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+                _cy, _cx = np.unravel_index(int(np.argmax(_d)), _d.shape)
+                bubble_center = (float(_cx), float(_cy))
+                anchor_center = (0.55 * bubble_center[0] + 0.45 * raw_cx, 0.55 * bubble_center[1] + 0.45 * raw_cy)
+            else:
+                mask = _apply_panel_border_barrier(cleaned_reference, bounds, mask, anchor_center)
+                page_safe_mask = mask
         # Bubble chat adalah UI ponsel, bukan lettering komik. Font komik +
         # outline tebal membuat teks terlihat ditempel (pyscho ch2 page-005
         # bubble-004, page-007 bubble-009). Pakai sans polos tanpa outline;
         # warna tetap mengikuti warna teks sumber.
         # Hanya panel ponsel yang benar-benar kotak yang dianggap chat. Balon
         # gelap/oval sering salah dilabeli CHAT_UI dan berakhir kecil + sans.
-        chat_like = (surface.get('surface_type') == 'CHAT_UI'
+        chat_like = (not mask_is_enclosed and profile_kind != 'shout_dark') and (
+            (surface.get('surface_type') == 'CHAT_UI'
                      and _shape_score(surface.get('safe_polygon') or []) >= .90
                      and float((surface.get('stats') or {}).get('gray_variance') or 1e9) <= 1500
                      and polygon_is_chat_panel(surface.get('safe_polygon') or [])) or (
@@ -934,9 +1020,11 @@ def render_page(args):
             and float(surface.get('stats', {}).get('color_ratio') or 0) >= .75
             and float(surface.get('stats', {}).get('gray_variance') or 1e9) <= 1200
             and _shape_score(surface.get('safe_polygon') or []) >= .70
-        )
+        ))
         if chat_like:
-            sans_chat = Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
+            sans_chat = Path('assets/fonts/pro/Barlow-Medium.ttf')
+            if not sans_chat.is_file():
+                sans_chat = Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
             if sans_chat.is_file():
                 selected_font = sans_chat
             stroke = 0
@@ -992,12 +1080,13 @@ def render_page(args):
                 style['fill_mode'] = 'solid'
             typography = {**typography, 'font_variant': 'regular',
                           'style_source': 'CHAT_UI_SANS', 'style_confidence': 1.0}
-        fitted=fit_text_v5(comic_text,selected_font,mask,max(22,args.min_font_size),preferred,stroke,anchor_center=anchor_center,alignment=alignment)
+        min_pt = min(preferred, 13 if profile_kind in ('tl_note', 'ui') else max(18, min(22, args.min_font_size)))
+        fitted=fit_text_v5(comic_text,selected_font,mask,min_pt,preferred,stroke,anchor_center=anchor_center,alignment=alignment)
         regular_font=args.font_dialogue or args.font
-        if not fitted and str(selected_font)!=str(regular_font):
-            fitted=fit_constrained_text(comic_text,selected_font,mask,stroke,anchor_center,alignment)
-        if not fitted and not is_system_window and str(selected_font)!=str(regular_font):
-            fallback=fit_text_v5(comic_text,regular_font,mask,max(22,args.min_font_size),preferred,stroke,anchor_center=anchor_center,alignment=alignment)
+        if not fitted and min_pt > 14:
+            fitted=fit_constrained_text(comic_text,selected_font,mask,stroke,anchor_center,alignment,min_floor=14,max_ceiling=min_pt)
+        if not fitted and not is_system_window and str(selected_font)!=str(regular_font) and profile_kind not in ('ui', 'tl_note', 'handwritten'):
+            fallback=fit_text_v5(comic_text,regular_font,mask,min_pt,preferred,stroke,anchor_center=anchor_center,alignment=alignment)
             if fallback:
                 fitted=fallback;selected_font=regular_font
                 typography={**typography,'font_variant':'regular','style_source':'FIT_FALLBACK','style_confidence':1.0,'font_fallback_reason':'VARIANT_DOES_NOT_FIT'}
@@ -1032,9 +1121,7 @@ def render_page(args):
                     typography={**typography,'font_variant':'regular','style_source':'FIT_FALLBACK','style_confidence':1.0,'font_fallback_reason':'VARIANT_DOES_NOT_FIT'}
                 break
         if not fitted:
-            # User-approved emergency floor for genuinely constrained text.
-            # Reuse the same safe mask: never enlarge/ignore balloon boundaries.
-            fitted=fit_constrained_text(comic_text,selected_font,mask,stroke,anchor_center,alignment)
+            fitted=fit_constrained_text(comic_text,selected_font,mask,stroke,anchor_center,alignment,min_floor=12,max_ceiling=21)
         if not fitted:
             # Perspective cards/SFX can receive an over-conservative inferred
             # polygon or collide with a neighbouring detection. The original
@@ -1089,16 +1176,16 @@ def render_page(args):
         # glyph layer against a differently shaped mask. A right-angle caption
         # keeps its transposed fit instead -- re-basing it would un-rotate the
         # caption it was just measured against.
-        if not right_angle:
+        if not right_angle and not mask_is_enclosed:
             for candidate_bounds,candidate_mask in exterior_candidates:
-                candidate=fit_text_v5(comic_text,selected_font,candidate_mask,max(22,args.min_font_size),preferred,stroke)
+                candidate=fit_text_v5(comic_text,selected_font,candidate_mask,min_pt,preferred,stroke)
                 if candidate:
                     bounds,mask,fitted=candidate_bounds,candidate_mask,candidate
                     page_safe_mask=mask
                     placement='automatic-exterior-comment-v1'
                     break
-        if str(surface.get('surface_type') or '').startswith('BUBBLE') and not right_angle:
-            fitted=recenter_fitted_block(fitted,mask,target=anchor_center)
+        if (mask_is_enclosed or str(surface.get('surface_type') or '').startswith('BUBBLE')) and not right_angle:
+            fitted=recenter_fitted_block(fitted,mask,target=bubble_center or anchor_center)
         elif not right_angle:
             # SFX/kata besar di atas artwork harus tetap di posisi teks aslinya;
             # pusat area aman bisa melenceng ke bawah.
@@ -1147,15 +1234,14 @@ def render_page(args):
             outline_color,
             rotation=rotation,rotation_center=anchor_center,safe_mask=rotation_safe_mask,
         )
+        if rotation and not mask_is_enclosed:
+            rotation_safe_mask = _apply_panel_border_barrier(cleaned_reference, bounds, rotation_safe_mask, anchor_center)
         if not painted and rotation:
-            # A translated block is often wider than its RAW source. Preserve
-            # the measured RAW angle by reducing size before giving up on the
-            # rotation; never clip rotated glyphs against the safe surface.
-            for rotated_size in range(fitted['font_size']-1,17,-1):
+            for rotated_size in range(fitted['font_size']-1, 11, -1):
                 rotated_fit=fit_text_v5(
                     comic_text,selected_font,mask,
                     rotated_size,rotated_size,stroke,
-                    anchor_center=anchor_center,
+                    anchor_center=anchor_center,alignment=alignment,
                 )
                 if not rotated_fit:
                     continue
@@ -1169,20 +1255,31 @@ def render_page(args):
                     painted=True
                     break
         if not painted and rotation and surface.get('surface_type')=='TILTED_CARD':
-            # OCR boxes in forms commonly overlap the detector's larger row
-            # region even though the visible label is safely contained. Keep
-            # the rotation inside this group's own bounded render rectangle.
-            painted=paint_fitted_text(
-                output,bounds,fitted,style,stroke,
-                outline_color,
-                rotation=rotation,rotation_center=anchor_center,
-                safe_mask=np.full(page_safe_mask.shape,255,np.uint8),
+            card_guard = _apply_panel_border_barrier(
+                cleaned_reference, bounds, np.full(page_safe_mask.shape, 255, np.uint8), anchor_center
             )
-            if painted:
-                placement+='-tilted-card-bounds'
+            for rotated_size in range(fitted['font_size'], 11, -1):
+                rotated_fit = fitted if rotated_size == fitted['font_size'] else fit_text_v5(
+                    comic_text, selected_font, mask, rotated_size, rotated_size, stroke,
+                    anchor_center=anchor_center, alignment=alignment,
+                )
+                if not rotated_fit:
+                    continue
+                if paint_fitted_text(
+                    output, bounds, rotated_fit, style, stroke,
+                    outline_color, rotation=rotation, rotation_center=anchor_center,
+                    safe_mask=card_guard,
+                ):
+                    fitted = rotated_fit
+                    placement += '-tilted-card-guarded'
+                    painted = True
+                    break
         if not painted:
             rotation=0.0
             paint_fitted_text(
+                output,bounds,fitted,style,stroke,
+                outline_color,safe_mask=page_safe_mask,
+            ) or paint_fitted_text(
                 output,bounds,fitted,style,stroke,
                 outline_color,
             )

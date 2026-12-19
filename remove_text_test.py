@@ -758,6 +758,13 @@ def main() -> int:
             })
             continue
         surface = surface_by_id.get(group["id"])
+        from title_logo_guard import is_decorative_title_logo
+        if is_decorative_title_logo(original, group["bbox"], surface):
+            results.append({
+                "id": group["id"], "status": "PRESERVED",
+                "reason": "DECORATIVE_TITLE_LOGO",
+            })
+            continue
         if args.strict_artwork_inpaint and source_credit:
             # Raw branding is handled exclusively by the conservative branding
             # stage, never by a dialogue-cleaning fallback with broader masks.

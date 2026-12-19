@@ -2,7 +2,7 @@ import unittest
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from typeset_engine_v5 import fit_text_v5, fit_constrained_text, symmetric_outline_mask, paint_fitted_text
+from typeset_engine_v5 import source_surface_mask, fit_text_v5, fit_constrained_text, symmetric_outline_mask, paint_fitted_text
 
 
 class V5GeometryTests(unittest.TestCase):
@@ -26,6 +26,13 @@ class V5GeometryTests(unittest.TestCase):
         ))
         pixels=np.asarray(output)
         self.assertGreater(np.count_nonzero(np.any(pixels<250,axis=2)),0)
+
+    def test_glow_is_clipped_to_safe_mask(self):
+        output=Image.new('RGB',(180,100),'black')
+        fitted={'origin':(40,35),'wrapped':'TEST','font':ImageFont.truetype(self.font,24),'spacing':3,'font_size':24}
+        safe=np.zeros((100,180),np.uint8);safe[25:75,30:155]=255
+        self.assertTrue(paint_fitted_text(output,(0,0,180,100),fitted,{'color':(120,10,10),'glow_color':(255,255,255),'glow_radius_ratio':.2,'glow_opacity':.5},2,(255,255,255),safe_mask=safe))
+        self.assertFalse(np.any(np.asarray(output)[safe==0]))
 
     def check_fit(self, mask):
         text = 'AKU AKAN KEMBALI BERSAMA TEMAN-TEMANKU.'
@@ -91,3 +98,16 @@ class V5GeometryTests(unittest.TestCase):
         center=((box[0]+box[2])/2,(box[1]+box[3])/2)
         self.assertLess(abs(center[0]-115),12)
         self.assertLess(abs(center[1]-78),12)
+
+    def test_slanted_artwork_surface_mask_stays_inside_polygon(self):
+        surface = {
+            "surface_type": "ARTWORK_TEXT",
+            "angle_degrees": 24.0,
+            "bbox": {"x": 100, "y": 100, "width": 200, "height": 140},
+            "polygon": [[120, 100], [300, 180], [280, 240], [100, 160]],
+        }
+        cleaned = np.ones((400, 450, 3), dtype=np.uint8) * 255
+        bounds, mask = source_surface_mask(cleaned, surface["bbox"], surface, [])
+        # Bottom-left corner of axis-aligned bbox (far outside slanted polygon) must stay masked out
+        x1, y1, _, _ = bounds
+        self.assertEqual(int(mask[235 - y1, 105 - x1]), 0)

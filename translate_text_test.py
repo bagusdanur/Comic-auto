@@ -7,6 +7,7 @@ import argparse
 import asyncio
 from difflib import SequenceMatcher
 import json
+import math
 import os
 import re
 import time
@@ -37,6 +38,41 @@ def collapse_duplicated_sentence(text: str) -> str:
     return match.group(1) if match else value
 
 
+def region_geometry_kind(region):
+    """Separate strongly rotated glyphs from horizontal labels before bbox grouping."""
+    polygon=region.get('polygon') or []
+    if len(polygon)>=2:
+        dx=polygon[1][0]-polygon[0][0];dy=polygon[1][1]-polygon[0][1]
+        angle=(math.degrees(math.atan2(dy,dx))+90)%180-90
+        if abs(angle)>=25:return 'rotated'
+    return 'horizontal'
+
+
+def compatible_geometry(a,b):
+    return a.get('_geometry_kind')==b.get('_geometry_kind')
+
+
+def _ensure_parts(group: dict) -> None:
+    """Grup dari luar group_dialogue belum punya daftar posisi kata."""
+    if "_parts" not in group:
+        box = group["bbox"]
+        group["_parts"] = [(box["y"], box["x"], group["text"])]
+
+
+ROW_BUCKET = 12
+
+
+def _reading_order(parts: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Urutan baca: baris dulu, lalu kiri-ke-kanan di baris itu.
+
+    Kata pada satu baris hampir tidak pernah punya y identik (100 vs 101
+    karena huruf naik/turun), jadi mengurutkan mentah menurut (y, x)
+    menaruh "PICK" di belakang seluruh baris. Selisih di bawah satu
+    kerning dianggap baris yang sama.
+    """
+    return sorted(parts, key=lambda item: (item[0] // ROW_BUCKET, item[1]))
+
+
 def merge_vertical_fragments(groups: list[dict]) -> list[dict]:
     """Merge OCR groups that substantially occupy the same speech bubble."""
     merged: list[dict] = []
@@ -44,6 +80,7 @@ def merge_vertical_fragments(groups: list[dict]) -> list[dict]:
         box = group["bbox"]
         target = merged[-1] if merged else None
         if target is not None:
+            _ensure_parts(target)
             other = target["bbox"]
             vertical_overlap = max(
                 0,
@@ -58,9 +95,10 @@ def merge_vertical_fragments(groups: list[dict]) -> list[dict]:
             )
             same_column = horizontal_overlap(box, other) >= 0.50
             close_stack = vertical_gap <= max(18, round(min(box["height"], other["height"]) * 0.16))
-            if same_column and (overlap_ratio >= 0.20 or close_stack):
+            if compatible_geometry(group,target) and same_column and (overlap_ratio >= 0.20 or close_stack):
                 target["text"] = f'{target["text"]} {group["text"]}'
                 target["source_region_ids"].extend(group["source_region_ids"])
+                target["_parts"].extend(group.get("_parts") or [(box["y"], box["x"], group["text"])])
                 right = max(other["x"] + other["width"], box["x"] + box["width"])
                 bottom = max(other["y"] + other["height"], box["y"] + box["height"])
                 other["x"], other["y"] = min(other["x"], box["x"]), min(other["y"], box["y"])
@@ -143,6 +181,30 @@ def trusted_region_ids(regions):
 
 
 def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
+    # Scanlator "read on our website" banners are not dialogue. They are
+    # rejected per region by promo_text.is_noise(), and the removal stage has
+    # a safety net that erases exactly those rejected regions. Do NOT suppress
+    # the whole page here: a promo header can sit above real story dialogue
+    # (soul-returned ch2 page 001), and nuking every group left the story text
+    # untranslated on the finished page.
+    # A CJK credit/logo glued to an English scanlator banner is not dialogue.
+    squashed = re.sub(r"[^a-z0-9]", "", " ".join(
+        str(item.get("text", "")) for item in regions).casefold())
+    page_is_promo = (
+        ("reader" in squashed and ("support" in squashed or "website" in squashed))
+        or ("support" in squashed and ("amazing" in squashed or "publish" in squashed))
+        or "bestpossible" in squashed
+        or "continuingtopublish" in squashed
+    )
+
+    def scanlator_logo(region: dict) -> bool:
+        text = str(region.get("text", ""))
+        return (
+            page_is_promo
+            and bool(re.search(r"[\u3400-\u9fff]", text))
+            and not re.search(r"[a-z]", text.casefold())
+        )
+
     TRUSTED = trusted_region_ids(regions)
 
     def trustworthy_region(region: dict) -> bool:
@@ -175,6 +237,7 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
         and len(region["text"].strip()) > 1
         and "http" not in region["text"].casefold()
         and not is_noise(region["text"])
+        and not scanlator_logo(region)
         # A huge one-glyph/two-glyph OCR region is an integrated action SFX,
         # even when Korean lettering is misread as a Latin fragment such as Hj.
         # A high-confidence read of a short word is text, not lettering: the
@@ -249,6 +312,7 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
         best_gap = None
         for index in range(len(groups)):
             candidate = groups[index]
+            if candidate.get("_geometry_kind")!=region_geometry_kind(region):continue
             last_box = candidate.get("_last_bbox", candidate["bbox"])
             gap = box["y"] - (last_box["y"] + last_box["height"])
             gap_limit = min(55, max(18, round(min(box["height"], last_box["height"]) * .65)))
@@ -263,7 +327,20 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
             # would happily swallow the 158px loot label sitting beside it.
             width_ratio = max(box["width"], last_box["width"]) / max(1, min(box["width"], last_box["width"]))
             left_delta = abs(box["x"] - last_box["x"])
-            if width_ratio > 1.6 or left_delta > 0.35 * min(box["width"], last_box["width"]):
+            # Baris terakhir sebuah paragraf sering jauh lebih pendek dan
+            # terpusat di dalam gelembung yang sama, jadi rasio lebar saja
+            # menolak kelanjutannya dan satu kalimat terpecah menjadi dua
+            # bubble ("...FIVE YEARS IN" + "PRISON..."): penerjemah lalu
+            # memotong kalimat di tengah dan sisanya diletakkan di kotak
+            # terpisah. Selama titik tengah baris baru masih sejajar dengan
+            # gelembung yang sedang dikumpulkan, itu kelanjutan baris, bukan
+            # label di kolom lain (label loot di samping bubble titik
+            # tengahnya jauh berbeda, jadi tetap ditolak).
+            group_box = candidate.get("bbox", last_box)
+            centre_delta = abs((box["x"] + box["width"] / 2) - (group_box["x"] + group_box["width"] / 2))
+            centre_limit = 0.25 * max(box["width"], group_box["width"])
+            if (width_ratio > 1.6 or left_delta > 0.35 * min(box["width"], last_box["width"])) \
+                    and centre_delta > centre_limit:
                 continue
             if best_gap is None or abs(gap) < abs(best_gap):
                 best_gap, best_index = gap, index
@@ -272,6 +349,7 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
             previous_box = previous["bbox"]
             previous["source_region_ids"].append(region["id"])
             previous["text"] += " " + region["text"]
+            previous["_parts"].append((box["y"], box["x"], region["text"]))
             right = max(previous_box["x"] + previous_box["width"], box["x"] + box["width"])
             bottom = max(previous_box["y"] + previous_box["height"], box["y"] + box["height"])
             previous_box["x"] = min(previous_box["x"], box["x"])
@@ -285,7 +363,9 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
             "text": region["text"],
             "bbox": dict(box),
             "source_region_ids": [region["id"]],
+            "_parts": [(box["y"], box["x"], region["text"])],
             "_last_bbox": dict(box),
+            "_geometry_kind": region_geometry_kind(region),
         })
     # OCR tiles can return neighboring words from the same visual line as
     # separate groups. Consolidate horizontally touching groups before asking
@@ -296,6 +376,7 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
         merged = False
         box = group["bbox"]
         for target in reversed(consolidated):
+            _ensure_parts(target)
             other = target["bbox"]
             vertical = max(0, min(box["y"] + box["height"], other["y"] + other["height"]) - max(box["y"], other["y"]))
             vertical_ratio = vertical / max(1, min(box["height"], other["height"]))
@@ -317,13 +398,15 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
                 and not same_row_words
             )
             if (
-                vertical_ratio >= 0.62
+                compatible_geometry(group,target)
+                and vertical_ratio >= 0.62
                 and not different_column
                 and horizontal_gap <= max(18, round(min(box["height"], other["height"]) * 0.75))
             ):
                 ordered = sorted([(other["x"], target["text"]), (box["x"], group["text"])])
                 target["text"] = " ".join(item[1] for item in ordered)
                 target["source_region_ids"].extend(group["source_region_ids"])
+                target["_parts"].extend(group.get("_parts") or [(box["y"], box["x"], group["text"])])
                 right = max(other["x"] + other["width"], box["x"] + box["width"])
                 bottom = max(other["y"] + other["height"], box["y"] + box["height"])
                 other["x"], other["y"] = min(other["x"], box["x"]), min(other["y"], box["y"])
@@ -347,12 +430,152 @@ def group_dialogue(regions: list[dict], minimum_y: int) -> list[dict]:
         item for item in groups
         if not re.search(r"you\s+can\s+rea[do]\b.{0,28}\bchapter\s+on", item["text"], re.I)
     ]
+    # Safety net: region yang tidak ikut tergabung (mis. kata besar "MY" di
+    # atas SFX) dulu hilang begitu saja sehingga tetap bahasa Inggris. Jadikan
+    # grup sendiri supaya ikut diterjemahkan & dibersihkan.
+    used_ids = {rid for g in groups for rid in g.get("source_region_ids", [])}
+    for region in regions:
+        rid = region.get("id")
+        if not rid or rid in used_ids:
+            continue
+        text = str(region.get("text") or "").strip()
+        # Safety net ini dulu mengembalikan region promo yang sudah dibuang
+        # group_dialogue() (mis. "TO SUPPORT US!" di soul-returned ch3 page 001)
+        # karena hanya 3 kata dan menempel di atas bubble cerita. Akibatnya
+        # banner scanlator ikut diterjemahkan dan diburn-in ke balloon. Jangan
+        # pernah menghidupkan kembali region yang promo_text sudah tolak.
+        if is_noise(text):
+            continue
+        if len([ch for ch in text if ch.isalpha()]) < 2:
+            continue
+        if float(region.get("confidence") or 0) < 0.55:
+            continue
+        if re.search(r"(?:SCAN|LUNATOONS|HTTPS?://|WWW\.|DISCORD|\.(?:COM|ORG|NET)\b)", text, re.I):
+            continue
+        box = region.get("bbox") or {}
+        if not all(key in box for key in ("x", "y", "width", "height")):
+            continue
+        # Jangan hidupkan lagi fragmen yang memang sengaja dibuang: terlalu
+        # kecil/tipis, sudah tercakup grup lain, atau duplikat teksnya.
+        if box["width"] < 24 or box["height"] < 18:
+            continue
+        if box["width"] / max(1, box["height"]) > 8 or box["height"] / max(1, box["width"]) > 8:
+            continue
+        normalized = " ".join(text.upper().split())
+        duplicated = False
+        for candidate in groups:
+            other = " ".join(str(candidate.get("text", "")).upper().split())
+            if normalized and normalized in other:
+                duplicated = True
+                break
+            cb = candidate["bbox"]
+            ix = min(box["x"] + box["width"], cb["x"] + cb["width"]) - max(box["x"], cb["x"])
+            iy = min(box["y"] + box["height"], cb["y"] + cb["height"]) - max(box["y"], cb["y"])
+            if ix > 0 and iy > 0 and ix * iy > 0.5 * min(box["width"] * box["height"], cb["width"] * cb["height"]):
+                duplicated = True
+                break
+        if duplicated:
+            continue
+        orphan_bbox = {"x": box["x"], "y": box["y"], "width": box["width"], "height": box["height"]}
+        # Kata pendek yang menempel pada grup lain (mis. "MY" di atas SFX
+        # "FIANCEE") lebih baik digabung supaya terjemahannya utuh.
+        target_group = None
+        if len(text.split()) <= 3:
+            for candidate in groups:
+                cb = candidate["bbox"]
+                overlap_x = min(box["x"] + box["width"], cb["x"] + cb["width"]) - max(box["x"], cb["x"])
+                if overlap_x <= 0.4 * min(box["width"], cb["width"]):
+                    continue
+                gap = max(cb["y"] - (box["y"] + box["height"]), box["y"] - (cb["y"] + cb["height"]))
+                if gap <= 0.9 * max(cb["height"], box["height"]):
+                    target_group = candidate
+                    break
+        if target_group is not None:
+            if box["y"] <= target_group["bbox"]["y"]:
+                target_group["text"] = f"{text} {target_group['text']}".strip()
+            else:
+                target_group["text"] = f"{target_group['text']} {text}".strip()
+            target_group["source_region_ids"].append(rid)
+            if "_parts" in target_group:
+                target_group["_parts"].append((box["y"], box["x"], text))
+            cb = target_group["bbox"]
+            right = max(cb["x"] + cb["width"], box["x"] + box["width"])
+            bottom = max(cb["y"] + cb["height"], box["y"] + box["height"])
+            cb["x"], cb["y"] = min(cb["x"], box["x"]), min(cb["y"], box["y"])
+            cb["width"], cb["height"] = right - cb["x"], bottom - cb["y"]
+            used_ids.add(rid)
+            continue
+        # Tanpa tetangga yang cocok, biarkan region ini seperti dulu (tidak
+        # dibuat grup baru) supaya fragmen dekoratif/promo tidak ikut diterjemahkan.
+        continue
     for index, group in enumerate(groups, 1):
         group["id"] = f"bubble-{index:03d}"
+        parts = group.pop("_parts", None)
+        if parts:
+            # Urutan baca = posisi di halaman, bukan urutan penggabungan:
+            # kata pada baris yang sama bisa bergabung paling akhir.
+            group["text"] = " ".join(
+                text for _, _, text in _reading_order(parts)
+            )
         group["text"] = collapse_duplicated_sentence(group["text"])
         group.pop("_last_bbox", None)
+        group.pop("_geometry_kind", None)
     return groups
 
+
+def _name_distance(first: str, second: str) -> int:
+    """Levenshtein sederhana untuk membandingkan varian nama."""
+    if first == second:
+        return 0
+    previous = list(range(len(second) + 1))
+    for i, char in enumerate(first, 1):
+        current = [i]
+        for j, other in enumerate(second, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1,
+                               previous[j - 1] + (char != other)))
+        previous = current
+    return previous[-1]
+
+
+def _snap_name_variants(source: str, translation: str, glossary: dict) -> str:
+    """Samakan ejaan nama dengan glosarium (mis. TORI -> TOURI).
+
+    Varian hanya diganti kalau nama itu memang muncul di teks sumber, jadi kata
+    biasa tidak ikut berubah.
+    """
+    if not translation or not glossary:
+        return translation
+    source_words = set()
+    for word in str(source).split():
+        core = word.strip(".,!?;:\"'").upper()
+        source_words.add(core)
+        for possessive in ("'S", "\u2019S"):
+            if core.endswith(possessive):
+                source_words.add(core[:-len(possessive)])
+    result = translation
+    for canonical in glossary.values():
+        canonical = str(canonical)
+        if len(canonical) < 4 or not canonical.replace("-", "").replace(" ", "").isalpha():
+            continue
+        if canonical.upper() not in source_words:
+            continue
+        for word in sorted(set(result.split()), key=len):
+            core = word.strip(".,!?;:\"'")
+            suffix = ""
+            for possessive in ("'s", "\u2019s", "'S", "\u2019S"):
+                if core.endswith(possessive):
+                    core, suffix = core[:-len(possessive)], core[-len(possessive):]
+                    break
+            if not core or not core.isalpha() or core.upper() == canonical.upper():
+                continue
+            if abs(len(core) - len(canonical)) > 1:
+                continue
+            if core[0].upper() != canonical[0].upper():
+                continue
+            if _name_distance(core.upper(), canonical.upper()) > 1:
+                continue
+            result = result.replace(word, word.replace(core + suffix, canonical + suffix))
+    return result
 
 async def main() -> int:
     parser = argparse.ArgumentParser()
@@ -363,9 +586,13 @@ async def main() -> int:
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--glossary", type=Path)
     parser.add_argument("--memory", type=Path)
+    parser.add_argument("--chapter")
+    parser.add_argument("--chapter-context", type=Path)
     parser.add_argument("--min-y", type=int, default=0)
     parser.add_argument("--output", type=Path, default=Path("output/translations.json"))
     args = parser.parse_args()
+    if not args.chapter:
+        args.chapter = next((p.name[len("chapter-"):] for p in args.ocr_json.parents if p.name.startswith("chapter-")), None)
     if args.env_file:
         load_env(args.env_file)
 
@@ -379,6 +606,9 @@ async def main() -> int:
         if structured.exists():
             memory_context = json.loads(structured.read_text(encoding="utf-8"))
     glossary = {**memory, **glossary}
+    from reference_memory import select_memory_context
+    memory_profile = memory_context
+    memory_folder = args.memory.parent / args.memory.stem if args.memory else Path("__no_memory__")
     request_items = [{"id": group["id"], "text": group["text"]} for group in groups]
     started = time.perf_counter()
     provider = create_provider(args.provider)
@@ -386,8 +616,16 @@ async def main() -> int:
     if chunk_size > 0 and len(request_items) > chunk_size:
         translations = []
         for start in range(0, len(request_items), chunk_size):
-            translations.extend(await provider.translate(request_items[start:start + chunk_size], glossary, memory_context))
+            chunk = request_items[start:start + chunk_size]
+            memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, chunk)
+            translations.extend(await provider.translate(chunk, glossary, memory_context))
     else:
+        memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, request_items)
+    if getattr(args, "chapter_context", None):
+        from chapter_context import load as load_chapter_context, prompt_block
+        chapter_block = prompt_block(load_chapter_context(args.chapter_context))
+        if chapter_block:
+            memory_context = {**memory_context, "chapter_context": chapter_block}
         translations = await provider.translate(request_items, glossary, memory_context)
     memory_updates = getattr(provider, "memory_updates", {})
     if args.memory:
@@ -399,10 +637,56 @@ async def main() -> int:
         temporary.write_text(json.dumps(merged_memory, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(args.memory)
     translated = {row["id"]: row for row in translations}
+    # Sebagian baris (mis. nama jurus) dikembalikan identik dengan sumber.
+    # Minta ulang khusus baris itu supaya tidak ada teks Inggris yang lolos.
+    hint = "[WAJIB DITERJEMAHKAN KE BAHASA INDONESIA, JANGAN SALIN BAHASA INGGRIS] "
+    retry = []
+    for group in groups:
+        row = translated.get(group["id"])
+        if not row:
+            continue
+        source = " ".join(str(group.get("text", "")).upper().split())
+        result_text = " ".join(str(row.get("translation", "")).upper().split())
+        # Hanya kalimat (>=4 kata) yang diminta ulang. Nama jurus/istilah
+        # khas (mis. "SHINING ARROW!") memang dibiarkan bahasa Inggris.
+        if source and source == result_text and len(source.split()) >= 4:
+            retry.append({"id": group["id"], "text": hint + group["text"]})
+    if retry:
+        try:
+            again = await provider.translate(retry, glossary, memory_context)
+            for item in again:
+                cleaned_text = str(item.get("translation", "")).replace(hint.strip(), "").strip()
+                if cleaned_text:
+                    item["translation"] = cleaned_text
+                    translated[item["id"]] = item
+        except Exception as error:
+            print(f"retry translate gagal: {error}", flush=True)
+    from pronoun_policy import normalize_pronouns
+    from language_memory import (restore_aliases, normalize_address_terms,
+                             enforce_established_address)
+    locked_policy = memory_context.get("editorial_policy", {})
+    pronoun_changes = 0
     for group in groups:
         row = translated[group["id"]]
-        group["translation"] = row["translation"]
+        normalized = normalize_pronouns(row["translation"], locked_policy)
+        pronoun_changes += normalized != row["translation"]
+        group["translation"] = normalized
         group["style"] = row.get("style") or "dialogue"
+        group["translation"] = _snap_name_variants(
+            group.get("text", ""), group["translation"], glossary
+        )
+        aliases = memory_context.get("aliases") or {}
+        if aliases:
+            group["translation"] = restore_aliases(group["translation"], aliases)
+        # Honorifik konsisten: "Mr. Takeru" tidak boleh jadi Pak/Mas/Tuan acak.
+        group["translation"] = normalize_address_terms(
+            group["translation"], group.get("text", ""), locked_policy
+        )
+        chapter_block = memory_context.get("chapter_context") or {}
+        group["translation"] = enforce_established_address(
+            group["translation"], chapter_block.get("address_used")
+        )
+        group["translation"] = re.sub(r"\\([*_~`\[\]])", r"\1", str(group["translation"]))
 
     result = {
         "provider": args.provider,
@@ -418,6 +702,9 @@ async def main() -> int:
         "memory_terms_used": len(glossary),
         "memory_terms_added": len([key for key in memory_updates if key not in memory]),
         "memory_profile_used": bool(memory_context),
+        "memory_reference_chapters": memory_context.get("reference_chapters", []),
+        "locked_pronoun_policy": locked_policy,
+        "pronoun_normalized_groups": pronoun_changes,
         "language_policy_version": POLICY_VERSION,
         "language_edit_pass": True,
         "terminology_validation": "passed",
