@@ -363,3 +363,24 @@ class BrandingV52Tests(unittest.TestCase):
             self.assertTrue(any(dec['action'] == 'REPLACED_PILL' for dec in report['decisions']))
             self.assertEqual(len(report['replacements']), 1)
 
+    def test_luacomic_intro_and_outro_promo_cards_are_trimmed(self):
+        image = np.full((5000, 800, 3), 255, np.uint8)
+        image[0:900] = 20
+        image[4400:5000] = 20
+        rs = [
+            region('CHAPTER 20 IS NOW', 200, 120, 380, 50),
+            region('ONLY ON LUACOMIC.NET', 170, 225, 450, 50),
+            region('READ AT LUACOMIC.ORG', 140, 1020, 520, 68),
+            region('TO SUPPORT US!', 220, 1100, 360, 68),
+            region('REAL DIALOGUE HERE', 200, 2400, 300, 50),
+            region('READ AT LUACOMIC.ORG', 140, 4180, 520, 70),
+            region('FOR THE FASTEST RELEASES!', 90, 4260, 620, 70),
+            region('DSC.GG/LUASCANS', 20, 4880, 240, 30),
+            region('ONLY ON LUACOMIC.NET', 170, 4920, 450, 48),
+        ]
+        top, bottom = card_bounds(image, rs)
+        self.assertGreaterEqual(top, 1170)
+        self.assertLess(top, 1300)
+        self.assertLessEqual(bottom, 4180)
+        self.assertGreater(bottom, 4050)
+

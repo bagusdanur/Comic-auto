@@ -263,6 +263,32 @@ def card_bounds(reference,regions):
         black=(reference.max(axis=2)<25).mean(axis=1)
         candidates=[y for y in range(int(credit_end)+4,int(start)) if np.all(black[max(0,y-4):y+4]>.99)]
         if candidates:bottom=min(bottom,max(candidates));break
+    # LuaComic intro/outro stacked promo cards ("READ AT LUACOMIC.ORG",
+    # "ONLY ON LUACOMIC.NET", "DSC.GG/LUASCANS"). Require explicit LuaComic
+    # domain anchors plus promo copy and a full-width pure-white edge.
+    lua_domain = lambda r: bool(re.search(r'LUA\s*C[O0]MIC[S5]?(?:\s*\.\s*(?:[O0]RG|NET|C[O0]M)|ORG)?|DSC\.GG/LUASCANS', text(r), re.I))
+    lua_promo_copy = re.compile(r'READ\s+(?:AT|ON|IT)|ONLY\s*ON|SUPPORT\s+US|CONTINUE\s+TRANSLAT|FASTEST\s*RELEASES|AVAILABLE\s+AND|JOIN\s+OUR\s+DISCORD', re.I)
+    lua_head = [r for r in regions if r['bbox']['y'] < min(h * .45, w * 2.1)]
+    lua_head_domains = [r for r in lua_head if lua_domain(r)]
+    if len(lua_head_domains) >= 2 and lua_promo_copy.search(' '.join(text(r) for r in lua_head)):
+        promo_head = [r for r in lua_head if lua_domain(r) or lua_promo_copy.search(text(r)) or re.search(r'CHAPTER\s+\d+\s+IS\s+NOW|THIS\s+CHAPTER\s+IS\s+TRANSLATED|OUR\s+WEBSITE', text(r), re.I)]
+        last_y = max(int(r['bbox']['y'] + r['bbox']['height']) for r in promo_head)
+        white = (reference.min(axis=2) > 242).mean(axis=1)
+        for edge in range(min(h - 16, last_y + 8), min(h - 16, last_y + round(w * .55))):
+            if np.all(white[edge:edge + 16] > .985):
+                top = max(top, edge)
+                break
+    lua_tail_start = max(top + 1, h - round(w * 2.5))
+    lua_tail = [r for r in regions if r['bbox']['y'] >= lua_tail_start]
+    lua_tail_domains = [r for r in lua_tail if lua_domain(r)]
+    if len(lua_tail_domains) >= 2 and lua_promo_copy.search(' '.join(text(r) for r in lua_tail)):
+        promo_tail = [r for r in lua_tail if lua_domain(r) or lua_promo_copy.search(text(r)) or re.search(r'CHAPTER\s+\d+\s+IS\s+NOW|PLEASE\s+VISIT\s+OUR\s+WEBSITE|WITHOUT\s+YOUR\s+SUPPORT|NOTIFIED\s+ABOUT|FAVORITE\s+MANHWA', text(r), re.I)]
+        first_y = min(int(r['bbox']['y']) for r in promo_tail)
+        white = (reference.min(axis=2) > 242).mean(axis=1)
+        candidates = [edge for edge in range(max(top + 16, first_y - round(w * .55)), max(top + 16, first_y - 4))
+                      if np.all(white[edge - 16:edge] > .985)]
+        if candidates:
+            bottom = min(bottom, max(candidates))
     if top>=bottom:raise RuntimeError('V5.2 invalid promo boundaries')
     return top,bottom
 
