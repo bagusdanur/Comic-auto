@@ -9,12 +9,13 @@ class SourceTypographyTests(unittest.TestCase):
         self.args=SimpleNamespace(font='cc-roman',font_dialogue='cc-roman',font_narration='cc-roman',
             font_thought='assets/fonts/wildwords/CC Wild Words Italic.ttf',font_shout='assets/fonts/wildwords/CC Wild Words Bold Italic.ttf',font_sfx='cc-bold-italic',font_chat='cc-roman')
 
-    def test_semantic_styles_use_variants(self):
+    def test_semantic_styles_use_single_font(self):
+        # SINGLE_FONT_MODE: thought/shout tidak lagi memakai varian italic/bold-italic
         image=np.zeros((20,40,3),np.uint8);box={'x':0,'y':0,'width':40,'height':20}
         thought=source_typography(image,image,box,'thought')
         shout=source_typography(image,image,box,'shout')
-        self.assertEqual(select_font(self.args,thought),self.args.font_thought)
-        self.assertEqual(select_font(self.args,shout),self.args.font_shout)
+        self.assertEqual(select_font(self.args,thought),'cc-roman')
+        self.assertEqual(select_font(self.args,shout),'cc-roman')
 
     def test_dialogue_defaults_to_roman_when_visual_signal_is_empty(self):
         image=np.zeros((20,40,3),np.uint8);box={'x':0,'y':0,'width':40,'height':20}
@@ -26,15 +27,14 @@ class SourceTypographyTests(unittest.TestCase):
         style={'semantic_style':'shout','font_variant':'regular'}
         self.assertEqual(select_font(self.args,style),'cc-roman')
 
-    def test_bold_raw_signal_selects_bold(self):
+    def test_bold_raw_signal_still_single_font(self):
         style={'semantic_style':'shout','font_variant':'bold'}
-        self.assertIn('animeace2_bld',select_font(self.args,style))
+        self.assertEqual(select_font(self.args,style),'cc-roman')
 
-    def test_missing_variant_falls_back_with_reason(self):
+    def test_missing_variant_irrelevant_in_single_font(self):
         self.args.font_thought='/missing/italic.ttf'
         style={'font_variant':'italic'}
         self.assertEqual(select_font(self.args,style),'cc-roman')
-        self.assertEqual(style['font_fallback_reason'],'FONT_UNAVAILABLE')
 
     def test_outline_does_not_increase_core_weight(self):
         import cv2

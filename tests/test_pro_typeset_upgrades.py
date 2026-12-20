@@ -63,14 +63,14 @@ class ProTypesetUpgradeTests(unittest.TestCase):
         dark = np.full((400, 400, 3), 15, dtype=np.uint8)
         bbox = {'x': 50, 'y': 50, 'width': 200, 'height': 80}
         p_hw = classify_comic_font_profile({'text': 'You look so pretty today.', 'style': 'dialogue', 'bbox': bbox}, {'surface_type': 'ARTWORK_TEXT'}, {'raw_bold_score': 1.2}, white, white, False)
-        self.assertEqual(p_hw['font_variant'], 'handwritten')
+        self.assertEqual(p_hw['font_variant'], 'regular')  # SINGLE_FONT_MODE
         self.assertEqual(p_hw['case_mode'], 'preserve')
         p_ui = classify_comic_font_profile({'text': '@NAHI** · JUST NOW.', 'style': 'narration', 'bbox': bbox}, {'surface_type': 'BUBBLE_FLAT'}, {'raw_bold_score': 1.5, 'raw_glyph_height': 16}, white, white, False)
-        self.assertEqual(p_ui['font_variant'], 'ui_regular')
+        self.assertEqual(p_ui['font_variant'], 'regular')  # SINGLE_FONT_MODE
         p_th = classify_comic_font_profile({'text': 'COULD IT BE...', 'style': 'thought', 'bbox': bbox}, {'surface_type': 'BUBBLE_FLAT'}, {'raw_bold_score': 1.5}, white, white, True)
-        self.assertEqual(p_th['font_variant'], 'italic')
+        self.assertEqual(p_th['font_variant'], 'regular')  # SINGLE_FONT_MODE
         p_dk = classify_comic_font_profile({'text': 'NOT MARRIED!', 'style': 'shout', 'bbox': bbox}, {'surface_type': 'CHAT_UI'}, {'raw_bold_score': 2.5}, dark, dark, True)
-        self.assertEqual(p_dk['font_variant'], 'display_impact')
+        self.assertEqual(p_dk['font_variant'], 'regular')  # SINGLE_FONT_MODE
 
     def test_decorative_title_logo_guard(self):
         img = np.full((400, 690, 3), 255, dtype=np.uint8)

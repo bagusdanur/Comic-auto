@@ -62,19 +62,6 @@ def _keep_seed_component(mask, x, y, w, h, a, b):
     return mask
 
 
-def _covers_raw_box(bounds, submask, box, min_frac=0.78):
-    x1, y1, x2, y2 = bounds
-    rx1 = max(0, int(box["x"]) - x1)
-    ry1 = max(0, int(box["y"]) - y1)
-    rx2 = min(submask.shape[1], int(box["x"] + box["width"]) - x1)
-    ry2 = min(submask.shape[0], int(box["y"] + box["height"]) - y1)
-    if rx2 <= rx1 or ry2 <= ry1:
-        return False
-    raw_area = max(1, int(box["width"]) * int(box["height"]))
-    covered = int((submask[ry1:ry2, rx1:rx2] > 0).sum())
-    return (covered / raw_area) >= min_frac
-
-
 def enclosed_bubble_mask(reference, box, others):
     x, y, w, h = (int(box[k]) for k in ('x', 'y', 'width', 'height'))
     ph, pw = reference.shape[:2]
@@ -126,9 +113,7 @@ def enclosed_bubble_mask(reference, box, others):
             yy, xx = np.where(mask)
             if len(xx):
                 l, t, r, bt = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
-                _cand = ((a + l, b + t, a + r, b + bt), mask[t:bt, l:r])
-                if _covers_raw_box(_cand[0], _cand[1], box):
-                    return _cand
+                return (a + l, b + t, a + r, b + bt), mask[t:bt, l:r]
 
         # 2) Enclosed DARK bubble (e.g. black spiky shout bubbles with white text)
         box_crop = crop[max(0, y - b):min(d - b, y + h - b), max(0, x - a):min(c - a, x + w - a)]
@@ -165,9 +150,7 @@ def enclosed_bubble_mask(reference, box, others):
                 yy, xx = np.where(mask)
                 if len(xx):
                     l, t, r, bt = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
-                    _cand = ((a + l, b + t, a + r, b + bt), mask[t:bt, l:r])
-                    if _covers_raw_box(_cand[0], _cand[1], box):
-                        return _cand
+                    return (a + l, b + t, a + r, b + bt), mask[t:bt, l:r]
 
         if not clipped_candidate:
             break

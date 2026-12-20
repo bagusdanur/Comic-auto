@@ -7,6 +7,9 @@ import cv2
 import numpy as np
 from source_text_color import source_text_color
 
+# SINGLE_FONT_MODE: 1 font saja seperti awal (CC Wild Words Roman).
+SINGLE_FONT_MODE = True
+
 _TL_NOTE_RE = re.compile(r"^\s*(?:TL/?N|T/N|PR/?N|ED|TS|QC|NOTE|SHADOWI|6TRI|[A-Z0-9_]{2,10})\s*:\s*\S", re.I)
 _UI_TEXT_RE = re.compile(
     r"(@[A-Za-z0-9_*]+|"
@@ -131,7 +134,7 @@ def source_typography(reference, cleaned, box, semantic_style="dialogue"):
     return result
 
 
-def classify_comic_font_profile(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=False):
+def _classify_comic_font_profile_varied(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=False):
     """Disciplined 6-category comic font routing matching RAW visual roles cleanly.
 
     Categories:
@@ -275,8 +278,24 @@ def classify_comic_font_profile(group, surface, typography, reference, cleaned_r
     }
 
 
+def classify_comic_font_profile(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=False):
+    info = _classify_comic_font_profile_varied(
+        group, surface, typography, reference, cleaned_reference,
+        has_enclosed_bubble=has_enclosed_bubble,
+    )
+    if SINGLE_FONT_MODE:
+        info = {
+            **info,
+            'font_variant': 'regular',
+            'style_source': str(info.get('style_source') or '') + '|SINGLE_FONT',
+        }
+    return info
+
+
 def select_font(args, typography):
     regular = args.font_dialogue or args.font
+    if SINGLE_FONT_MODE:
+        return regular
     variant = typography.get('font_variant', 'regular')
     mapping = {
         'italic': getattr(args, 'font_thought', None),
@@ -288,7 +307,6 @@ def select_font(args, typography):
         'sfx_impact': 'assets/fonts/pro/Bangers-Regular.ttf',
         'sfx_casual': 'assets/fonts/pro/ComicNeue-BoldItalic.ttf',
         'ui_regular': 'assets/fonts/pro/Barlow-Medium.ttf',
-        'ui_medium': 'assets/fonts/pro/Barlow-Medium.ttf',
         'ui_bold': 'assets/fonts/pro/Barlow-Bold.ttf',
     }
     selected = mapping.get(variant) or regular

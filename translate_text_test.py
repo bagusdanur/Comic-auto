@@ -589,7 +589,6 @@ async def main() -> int:
     parser.add_argument("--chapter")
     parser.add_argument("--chapter-context", type=Path)
     parser.add_argument("--min-y", type=int, default=0)
-    parser.add_argument("--image", type=Path)
     parser.add_argument("--output", type=Path, default=Path("output/translations.json"))
     args = parser.parse_args()
     if not args.chapter:
@@ -610,54 +609,24 @@ async def main() -> int:
     from reference_memory import select_memory_context
     memory_profile = memory_context
     memory_folder = args.memory.parent / args.memory.stem if args.memory else Path("__no_memory__")
+    request_items = [{"id": group["id"], "text": group["text"]} for group in groups]
     started = time.perf_counter()
-    vision_guidance = {}
-    if getattr(args, "image", None) and args.image.is_file() and os.getenv("VISION_GUIDE", "1") != "0":
-        try:
-            from vision_guide import analyze_page_with_vision
-            vision_guidance = analyze_page_with_vision(args.image, groups, glossary, memory_context)
-        except Exception as _ve:
-            print(f"Vision guide fallback to text-only: {_ve}")
-            vision_guidance = {}
-    vision_translations = []
-    remaining_groups = []
-    for group in groups:
-        vg = vision_guidance.get(group["id"])
-        if vg:
-            group["visual_role"] = vg.get("visual_role") or ""
-            group["container_id"] = vg.get("container_id") or ""
-            group["text_color_hint"] = vg.get("text_color_hint") or ""
-            if vg.get("vision_model"):
-                group["vision_model"] = vg["vision_model"]
-            if vg.get("corrected_source") and len(vg["corrected_source"]) >= 2:
-                group["ocr_text"] = group["text"]
-                group["text"] = vg["corrected_source"]
-            if vg.get("visual_role") in ("skip_logo", "skip_noise"):
-                vision_translations.append({"id": group["id"], "translation": group["text"], "style": "dialogue"})
-                continue
-            if vg.get("translation"):
-                v_style = vg["visual_role"] if vg["visual_role"] in ("dialogue", "narration", "thought", "shout", "sfx") else ("shout" if vg["visual_role"] == "shout_dark" else "dialogue")
-                vision_translations.append({"id": group["id"], "translation": vg["translation"], "style": v_style})
-                continue
-        remaining_groups.append(group)
-    request_items = [{"id": group["id"], "text": group["text"]} for group in remaining_groups]
     provider = create_provider(args.provider)
     chunk_size = int(os.getenv("NINEROUTER_CHUNK_SIZE", "4")) if args.provider == "9router" else len(request_items)
-    translations = list(vision_translations)
-    if request_items:
-        if chunk_size > 0 and len(request_items) > chunk_size:
-            for start in range(0, len(request_items), chunk_size):
-                chunk = request_items[start:start + chunk_size]
-                memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, chunk)
-                translations.extend(await provider.translate(chunk, glossary, memory_context))
-        else:
-            memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, request_items)
-            if getattr(args, "chapter_context", None):
-                from chapter_context import load as load_chapter_context, prompt_block
-                chapter_block = prompt_block(load_chapter_context(args.chapter_context))
-                if chapter_block:
-                    memory_context = {**memory_context, "chapter_context": chapter_block}
-            translations.extend(await provider.translate(request_items, glossary, memory_context))
+    if chunk_size > 0 and len(request_items) > chunk_size:
+        translations = []
+        for start in range(0, len(request_items), chunk_size):
+            chunk = request_items[start:start + chunk_size]
+            memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, chunk)
+            translations.extend(await provider.translate(chunk, glossary, memory_context))
+    else:
+        memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, request_items)
+    if getattr(args, "chapter_context", None):
+        from chapter_context import load as load_chapter_context, prompt_block
+        chapter_block = prompt_block(load_chapter_context(args.chapter_context))
+        if chapter_block:
+            memory_context = {**memory_context, "chapter_context": chapter_block}
+        translations = await provider.translate(request_items, glossary, memory_context)
     memory_updates = getattr(provider, "memory_updates", {})
     if args.memory:
         args.memory.parent.mkdir(parents=True, exist_ok=True)
