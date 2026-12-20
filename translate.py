@@ -81,6 +81,9 @@ def run_stage(name: str, command: list[str], cwd: Path, status: dict, status_pat
     print(f"[{name}] complete in {status['durations'][name]}s", flush=True)
 
 
+from logo_stamp import stamp_logo
+
+
 def export_image(source: Path, destination: Path) -> None:
     suffix = destination.suffix.casefold()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -105,6 +108,7 @@ def main() -> int:
     parser.add_argument("--env-file", type=Path, default=Path(".env.9router"))
     parser.add_argument("--glossary", type=Path)
     parser.add_argument("--memory", type=Path)
+    parser.add_argument("--chapter")
     parser.add_argument("--min-y", type=int, default=0)
     parser.add_argument("--font", default="assets/fonts/wildwords/CC Wild Words Roman.ttf")
     parser.add_argument("--min-font-size", type=int, default=22)
@@ -114,6 +118,8 @@ def main() -> int:
         default=os.getenv("TYPESET_LAYOUT_ENGINE", "legacy").casefold(),
     )
     parser.add_argument("--job-dir", type=Path)
+    parser.add_argument("--chapter-context", type=Path,
+                        help="Berkas konteks dialog halaman sebelumnya untuk chapter ini")
     parser.add_argument(
         "--pipeline-engine", choices=KNOWN_ENGINES,
         default=requested_engine(),
@@ -174,7 +180,10 @@ def main() -> int:
     hybrid_report = job_dir / "hybrid-report.json"
 
     try:
-        run_stage("OCR", [python, str(root / "translate_test.py"), str(input_path), "--output-dir", str(job_dir)], root, status, status_path)
+        ocr_command = [python, str(root / "translate_test.py"), str(input_path), "--output-dir", str(job_dir)]
+        if os.getenv('TRANSLATOR_OCR_SOCKET'):
+            ocr_command = [python, str(root / "resident_ocr.py"), "page", str(input_path), "--output-dir", str(job_dir)]
+        run_stage("OCR", ocr_command, root, status, status_path)
         translation_command = [
             python, str(root / "translate_text_test.py"), str(ocr_json),
             "--provider", args.provider, "--min-y", str(args.min_y),
@@ -187,6 +196,10 @@ def main() -> int:
             translation_command += ["--glossary", str(args.glossary.resolve())]
         if args.memory:
             translation_command += ["--memory", str(args.memory.resolve())]
+        if args.chapter_context:
+            translation_command += ["--chapter-context", str(args.chapter_context)]
+        if args.chapter:
+            translation_command += ["--chapter", args.chapter]
         run_stage("TRANSLATION", translation_command, root, status, status_path)
 
         translations = json.loads(translations_json.read_text(encoding="utf-8"))
@@ -215,6 +228,7 @@ def main() -> int:
                 "reason": "NO_SAFE_DIALOGUE_PASSTHROUGH",
             }, indent=2), encoding="utf-8")
             export_image(typeset, output_path)
+            stamp_logo(output_path)
             ocr = json.loads(ocr_json.read_text(encoding="utf-8"))
             promo_only = is_promo_only_page(ocr)
             status.update({
@@ -276,6 +290,8 @@ def main() -> int:
             ], root, status, status_path)
 
         export_image(typeset, output_path)
+        # Branding Ryukomik otomatis: logo di sudut bawah setiap halaman hasil.
+        stamp_logo(output_path)
         with Image.open(input_path) as source, Image.open(output_path) as result:
             if source.size != result.size:
                 output_path.unlink(missing_ok=True)
