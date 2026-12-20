@@ -18,7 +18,11 @@ NEVER split Indonesian clitics from their stem: write "kukumpulkan" (not "ku kum
 Keep ONE consistent register inside a single sentence and across a character's monologue.
 Names, places and named skills follow canonical terminology. Approved terminology wins over style.
 Read interrupted bubbles as a sequence; preserve unfinished speech, emotion, jokes and plot facts.
-Silently proofread every single line for typos, leftover English words, stiff wording, and natural spoken rhythm before returning JSON. Output no editorial notes.'''
+WAJIB pakai kata Bahasa Indonesia yang nyata dan lazim di KBBI atau percakapan sehari-hari Indonesia.
+DILARANG mengarang kata/imbuhan aneh atau tidak ada dalam Bahasa Indonesia (contoh salah: "kekejauhan", "seberdekat", "nungkep", "kegedean" untuk "too close" — untuk "too close" pakai "terlalu dekat" atau "kedekatan"; untuk "bowing my head" pakai "menundukkan kepala" atau "nunduk").
+DILARANG membalik makna kalimat sumber (misal "a little red, doesn't hurt" HARUS tetap "agak merah, nggak sakit", BUKAN "nggak merah").
+Abaikan sampah OCR acak di ujung kalimat (seperti "iCHNH", "iON") — jangan ikut dimasukkan ke terjemahan.
+Silently proofread every single line for invented/unnatural Indonesian words, typos, leftover English words, stiff wording, and natural spoken rhythm before returning JSON. Output no editorial notes.'''
 
 def restore_aliases(text, aliases):
     """Kembalikan varian istilah/nama ke bentuk kanonik dari memori.

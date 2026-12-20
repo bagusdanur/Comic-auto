@@ -613,17 +613,20 @@ async def main() -> int:
     started = time.perf_counter()
     provider = create_provider(args.provider)
     chunk_size = int(os.getenv("NINEROUTER_CHUNK_SIZE", "4")) if args.provider == "9router" else len(request_items)
+    chapter_block = ""
+    if getattr(args, "chapter_context", None):
+        from chapter_context import load as load_chapter_context, prompt_block
+        chapter_block = prompt_block(load_chapter_context(args.chapter_context))
     if chunk_size > 0 and len(request_items) > chunk_size:
         translations = []
         for start in range(0, len(request_items), chunk_size):
             chunk = request_items[start:start + chunk_size]
             memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, chunk)
+            if chapter_block:
+                memory_context = {**memory_context, "chapter_context": chapter_block}
             translations.extend(await provider.translate(chunk, glossary, memory_context))
     else:
         memory_context = select_memory_context(memory_profile, memory_folder, args.chapter, request_items)
-    if getattr(args, "chapter_context", None):
-        from chapter_context import load as load_chapter_context, prompt_block
-        chapter_block = prompt_block(load_chapter_context(args.chapter_context))
         if chapter_block:
             memory_context = {**memory_context, "chapter_context": chapter_block}
         translations = await provider.translate(request_items, glossary, memory_context)

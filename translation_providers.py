@@ -145,7 +145,8 @@ class TranslationProvider(abc.ABC):
                 else:
                     edited=parse_json_object(await self._request(
                         prompt+'\n\nYou are now the Indonesian dialogue editor. Revise this draft, checking every line against the original reading-order dialogue above. '
-                        'Remove stiff calques and confusing phrasing, not just spelling errors. '
+                        'Remove stiff calques, reversed meanings, OCR garbage fragments, and any invented or non-existent Indonesian words/affixes (e.g. NEVER write "kekejauhan", "seberdekat", "kegedean" for "too close", or "nungkep"). '
+                        'Every single word MUST be real, natural Indonesian used by native Indonesian comic readers. Never distort or invert the source meaning just to sound casual. '
                         'For example, avoid "terlalu tidak tahu apa-apa"; express the contextual lack of understanding naturally. '
                         'Choose a natural form of address instead of literal occupational titles when appropriate. '
                         'Keep canonical names and terms, intensity, uncertainty, negation, comparisons and unfinished speech intact. '
