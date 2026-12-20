@@ -42,6 +42,6 @@ def is_noise(text: str) -> bool:
         or any(token in compact for token in (
             "evascans", "readthisseriesonly", "scanlation",
             "makesuretoreadthisonlyatourwebsite", "enthunderscans",
-            "thunderscansteam", "qiscans", "oiscans",
+            "thunderscansteam", "qiscans", "oiscans", "luacomic",
         ))
     )

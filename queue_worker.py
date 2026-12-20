@@ -249,6 +249,11 @@ def _process_job(database, job: dict, root: Path, *, resume: bool = False, ocr_s
         # cancellation/result handling while resuming only its branding step.
         run_command=command if cached_pipeline is None else [sys.executable,'-c','pass']
         child_env = os.environ.copy()
+        if batch and bool(options.get("branding_enabled", True)):
+            # apply_branding replaces source scanlator marks cleanly in place;
+            # disable translate.py's blind bottom-corner logo stamp so it never
+            # overlaps speech bubbles or collides with raw logos before branding.
+            child_env["LOGO_STAMP_ENABLED"] = "0"
         child_env.pop('TRANSLATOR_OCR_SOCKET',None)
         child_env.pop('TRANSLATOR_OCR_PID',None)
         child_env.pop('TRANSLATOR_OCR_OWNER_PID',None)

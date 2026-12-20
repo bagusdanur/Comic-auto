@@ -354,6 +354,40 @@ def pill_mask(reference,group):
                 labels,stats,icons=candidate_labels,candidate_stats,candidates
                 n=len(stats)
                 break
+    if not icons:
+        # General fallback for dark-gray/charcoal/black scanlator ribbons
+        # (non-purple badges) anchored by an OCR-confirmed domain caption.
+        inner=reference[max(0,int(y)):min(h,int(bottom)),max(0,int(x)):min(w,int(right))]
+        if inner.size:
+            ig=inner.mean(axis=2)
+            isat=inner.max(axis=2).astype(np.int16)-inner.min(axis=2).astype(np.int16)
+            if float(((ig<145)&(isat<35)).mean())>=.25:
+                cg=crop.mean(axis=2)
+                csat=crop.max(axis=2).astype(np.int16)-crop.min(axis=2).astype(np.int16)
+                rib=cv2.morphologyEx(((cg<175)&(csat<40)).astype(np.uint8),cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+                rn,rlab,rstats,_=cv2.connectedComponentsWithStats(rib)
+                rseed=rlab[max(0,int(y)-y1):max(1,int(bottom)-y1),max(0,int(x)-x1):max(1,int(right)-x1)]
+                rchosen=set(np.unique(rseed))-{0}
+                rparts=[]
+                bw_c=max(1,int(right)-int(x));bh_c=max(1,int(bottom)-int(y))
+                for rlabel in range(1,rn):
+                    rx_,ry_,rw_,rh_,rarea=rstats[rlabel]
+                    if rw_>w*.50 or rh_>w*.14:continue
+                    if rx_<=0 and rx_+rw_>=crop.shape[1]:continue
+                    gx1,gy1,gx2,gy2=x1+int(rx_),y1+int(ry_),x1+int(rx_+rw_),y1+int(ry_+rh_)
+                    if rlabel in rchosen and rw_>=bw_c*.85 and rh_>=bh_c*.65:
+                        rparts.append((gx1,gy1,gx2,gy2))
+                    elif rarea>=80 and gy1<=bottom+bh_c*.8 and gy2>=y-bh_c*.8:
+                        if (gx2>=x-round(w*.03) and gx1<x) or (gx1<=right+round(w*.03) and gx2>right):
+                            rparts.append((gx1,gy1,gx2,gy2))
+                if rparts:
+                    bx1=max(0,min(min(q[0] for q in rparts),int(x))-4)
+                    by1=max(0,min(min(q[1] for q in rparts),int(y))-4)
+                    bx2=min(w,max(max(q[2] for q in rparts),int(right))+4)
+                    by2=min(h,max(max(q[3] for q in rparts),int(bottom))+4)
+                    rmask=np.zeros((h,w),np.uint8)
+                    rmask[by1:by2,bx1:bx2]=255
+                    return rmask,(bx1,by1,bx2,by2)
     if not icons:raise RuntimeError('V5.2 cannot locate source pill emblem')
     icon=min(icons)[1];ix,iy,iw,ih,_=stats[icon]
     # Include purple outline/tip at the right, but not unrelated colored art.
@@ -513,6 +547,59 @@ def mistscans_mark_mask(reference, group):
     return mask, bounds
 
 
+
+def _is_luacomic(text):
+    return bool(re.search(r'LUA\s*C[O0]MIC[S5]?(?:\s*\.\s*(?:[O0]RG|C[O0]M|NET))?', str(text or ''), re.I))
+
+
+def luacomic_mark_mask(reference, group):
+    """Measure LuaComic's dark-gray ribbon and left diamond crescent emblem."""
+    h, w = reference.shape[:2]
+    boxes = [r['bbox'] for r in group]
+    x = min(int(b['x']) for b in boxes); y = min(int(b['y']) for b in boxes)
+    right = max(int(b['x'] + b['width']) for b in boxes)
+    bottom = max(int(b['y'] + b['height']) for b in boxes)
+    bw = max(1, right - x); bh = max(1, bottom - y)
+    inner = reference[max(0, y):min(h, bottom), max(0, x):min(w, right)]
+    if not inner.size:
+        raise RuntimeError('V5.2 cannot locate source pill emblem')
+    ig = inner.mean(axis=2)
+    isat = inner.max(axis=2).astype(np.int16) - inner.min(axis=2).astype(np.int16)
+    if float(((ig < 145) & (isat < 35)).mean()) < .20:
+        raise RuntimeError('V5.2 cannot locate source pill emblem')
+    x1 = max(0, x - round(w * .14)); x2 = min(w, right + round(w * .10))
+    y1 = max(0, y - round(w * .05)); y2 = min(h, bottom + round(w * .05))
+    crop = reference[y1:y2, x1:x2]
+    cg = crop.mean(axis=2)
+    csat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
+    ribbon = cv2.morphologyEx(((cg < 175) & (csat < 40)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ribbon)
+    seed = labels[max(0, y - y1):max(1, bottom - y1), max(0, x - x1):max(1, right - x1)]
+    chosen = set(np.unique(seed)) - {0}
+    parts = []
+    for label in range(1, n):
+        lx, ly, lw, lh, area = stats[label]
+        if lw > w * .50 or lh > w * .14:
+            continue
+        gx1, gy1, gx2, gy2 = x1 + int(lx), y1 + int(ly), x1 + int(lx + lw), y1 + int(ly + lh)
+        if label in chosen:
+            parts.append((gx1, gy1, gx2, gy2))
+        elif area >= 80 and gy1 <= bottom + bh * .8 and gy2 >= y - bh * .8:
+            if (gx2 >= x - round(w * .03) and gx1 < x) or (gx1 <= right + round(w * .03) and gx2 > right):
+                parts.append((gx1, gy1, gx2, gy2))
+    if parts:
+        bx1 = min(q[0] for q in parts); by1 = min(q[1] for q in parts)
+        bx2 = max(q[2] for q in parts); by2 = max(q[3] for q in parts)
+    else:
+        bx1 = x - round(bw * .50); bx2 = right + round(bw * .28)
+        by1 = y - round(bh * .50); by2 = bottom + round(bh * .50)
+    bounds = (max(0, min(bx1, x) - 4), max(0, min(by1, y) - 4),
+              min(w, max(bx2, right) + 4), min(h, max(by2, bottom) + 4))
+    mask = np.zeros((h, w), np.uint8)
+    mask[bounds[1]:bounds[3], bounds[0]:bounds[2]] = 255
+    return mask, bounds
+
+
 def apply_branding_v52(image_path,ocr_path,logo_path,text_path,*,first_page=False,banner_path=None,inpaint=None,logo_layout=None,branding_version=VERSION):
     with Image.open(image_path) as opened:output=np.array(opened.convert('RGB'))
     page=Path(ocr_path).parent
@@ -621,6 +708,7 @@ def apply_branding_v52(image_path,ocr_path,logo_path,text_path,*,first_page=Fals
                          and re.search(r'READ\s+THIS\s+SERIES\s+ONLY\s+AT',combined,re.I))
         is_dusk_pill=bool(re.search(r'DUSK\s*SCANS?(?:\.COM)?',combined,re.I))
         is_mistscans_mark=bool(re.search(r'MIST\s*SCANS?(?:\.COM)?',combined,re.I))
+        is_luacomic_mark=any(_is_luacomic(r.get('text','')) for r in group)
         # Tiny in-panel scanlator signatures are a capsule plus a separate
         # circular avatar/emblem. OCR usually sees only the domain, so treat
         # that compact domain as a pill and erase the complete visual mark.
@@ -631,7 +719,7 @@ def apply_branding_v52(image_path,ocr_path,logo_path,text_path,*,first_page=Fals
             and box_width <= w*.34 and box_height <= w*.09
             and re.search(r'(?:MADARA|EVA|SCAN|\.(?:COM|ORG))',combined,re.I)
         )
-        is_pill=bool(is_eva_pill
+        is_pill=bool(is_eva_pill or is_luacomic_mark
                      or is_mistscans_mark
                      or is_compact_brand_pill
                      or re.search(r'(?:YOU|[YC]?OU)\s*CAN\s*READ\s*(?:THE\s+)?CHAPTER',combined,re.I)
@@ -644,9 +732,11 @@ def apply_branding_v52(image_path,ocr_path,logo_path,text_path,*,first_page=Fals
                     mask,bounds=dusk_pill_mask(reference,group)
                 elif is_mistscans_mark:
                     mask,bounds=mistscans_mark_mask(reference,group)
+                elif is_luacomic_mark:
+                    mask,bounds=luacomic_mark_mask(reference,group)
                 else:
                     mask,bounds=pill_mask(reference,group)
-                if is_compact_brand_pill and not is_eva_pill and not is_dusk_pill:
+                if is_compact_brand_pill and not is_eva_pill and not is_dusk_pill and not is_luacomic_mark:
                     # The round Madara avatar is frequently disconnected from
                     # the purple capsule, so component tracing can select only
                     # the bar. User-approved source replacement must erase the
@@ -765,7 +855,10 @@ def apply_branding_v52(image_path,ocr_path,logo_path,text_path,*,first_page=Fals
             if target<=20:raise RuntimeError('V5.2 cannot fit replacement logo inside source pill')
             layout_details={}
             if logo_layout is not None:
-                mark,pos,layout_details=logo_layout(logo,bounds,mask,output,protected)
+                try:
+                    mark,pos,layout_details=logo_layout(logo,bounds,mask,output,protected)
+                except RuntimeError:
+                    pass
             # Composite only the rectangle the mark touches. The whole-page
             # RGBA round trip this replaces costs a PIL copy plus a 4-byte
             # canvas plus a fresh RGB array -- ~487 MB on a 60 000 px webtoon

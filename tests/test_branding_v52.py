@@ -316,3 +316,50 @@ class BrandingV52Tests(unittest.TestCase):
         mask,box=pill_mask(np.array(im),rs)
         self.assertGreaterEqual(box[2],258)
         self.assertTrue(mask[144,257])
+
+    def test_luacomic_dark_gray_ribbon_is_erased_and_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            im = Image.new('RGB', (800, 400), 'white')
+            d = ImageDraw.Draw(im)
+            # Left tilted diamond emblem + dark charcoal ribbon + pointed right tip
+            d.polygon([(101, 158), (130, 129), (160, 158), (130, 188)], fill=(70, 70, 70))
+            d.rectangle((145, 138, 330, 178), fill=(68, 68, 68))
+            d.polygon([(330, 138), (351, 158), (330, 178)], fill=(68, 68, 68))
+            im.save(p / 'page.png')
+            Image.new('RGBA', (200, 80), (130, 30, 190, 255)).save(p / 'logo.png')
+            rs = [region('LUACOMIC.ORG', 167, 141, 148, 32)]
+            (p / 'ocr.json').write_text(json.dumps({'regions': rs}))
+            def flat_inpaint(ref, m):
+                out = ref.copy()
+                out[m > 0] = 255
+                return out
+            report = apply_branding_v52(p / 'page.png', p / 'ocr.json', p / 'logo.png', None, inpaint=flat_inpaint)
+            self.assertTrue(any(dec['action'] == 'REPLACED_PILL' for dec in report['decisions']))
+            self.assertEqual(len(report['replacements']), 1)
+            after = np.array(Image.open(p / 'page.png'))
+            # Entire left diamond emblem and right ribbon tip must be gone (no dark-gray pixels left).
+            gray = after.mean(axis=2)
+            sat = after.max(axis=2).astype(np.int16) - after.min(axis=2).astype(np.int16)
+            self.assertEqual(int(((gray < 120) & (sat < 20)).sum()), 0)
+            # Purple replacement logo must appear inside the erased area.
+            self.assertGreater(int(((after[:, :, 0] > 100) & (after[:, :, 2] > 150)).sum()), 500)
+
+    def test_generic_dark_neutral_ribbon_pill_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            im = Image.new('RGB', (800, 400), 'white')
+            d = ImageDraw.Draw(im)
+            d.rectangle((120, 140, 340, 180), fill=(55, 55, 55))
+            im.save(p / 'page.png')
+            Image.new('RGBA', (200, 80), (130, 30, 190, 255)).save(p / 'logo.png')
+            rs = [region('DARKSCANS.ORG', 160, 145, 150, 30)]
+            (p / 'ocr.json').write_text(json.dumps({'regions': rs}))
+            def flat_inpaint(ref, m):
+                out = ref.copy()
+                out[m > 0] = 255
+                return out
+            report = apply_branding_v52(p / 'page.png', p / 'ocr.json', p / 'logo.png', None, inpaint=flat_inpaint)
+            self.assertTrue(any(dec['action'] == 'REPLACED_PILL' for dec in report['decisions']))
+            self.assertEqual(len(report['replacements']), 1)
+
