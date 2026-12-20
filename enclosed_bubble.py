@@ -150,8 +150,10 @@ def enclosed_bubble_mask(reference, box, others):
 
         # 2) Enclosed DARK bubble (e.g. black spiky shout bubbles with white text)
         box_crop = crop[max(0, y - b):min(d - b, y + h - b), max(0, x - a):min(c - a, x + w - a)]
-        if box_crop.size and float(np.median(box_crop)) < 75:
-            dark = (crop.max(axis=2) < 60).astype(np.uint8)
+        if box_crop.size and float(np.median(box_crop)) < 95:
+            # Use grayscale luminance (< 92) instead of max(RGB) < 60 so dark-red,
+            # dark-purple, and dark-navy gradient spiky bubbles are detected cleanly!
+            dark = (cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) < 92).astype(np.uint8)
             # Fill white text holes inside the dark bubble, then open with a 15px disk
             # so thin panel borders & spiky outer needles detach from the solid bubble core.
             dark_closed = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
@@ -184,7 +186,7 @@ def enclosed_bubble_mask(reference, box, others):
                 if len(xx):
                     l, t, r, bt = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
                     _cand = ((a + l, b + t, a + r, b + bt), mask[t:bt, l:r])
-                    if _covers_raw_box(_cand[0], _cand[1], box):
+                    if _covers_raw_box(_cand[0], _cand[1], box, min_frac=0.65):
                         return _cand
 
         if not clipped_candidate:
