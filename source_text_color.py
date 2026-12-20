@@ -65,7 +65,12 @@ def source_text_color(reference, cleaned, box, include_mask=False):
     # Pure white glyph interiors on colored buttons/banners/dark surfaces take
     # precedence over pale tinted antialiased fringes (e.g. white text on light-blue UI button).
     light_core = removed & (hsv[:, :, 2] > 228) & (hsv[:, :, 1] < 36)
-    if (back_lum < 232 or back_sat > 20) and light_core.sum() > max(24, count * 1.05):
+    dark_ink = removed & (hsv[:, :, 2] < 125)
+    # Dark-filled letters with a white halo on pastel/lavender boxes have substantial dark_ink;
+    # genuine white text on a colored button (e.g. POST DELET) has virtually zero dark_ink!
+    _not_dark_with_halo = int(dark_ink.sum()) < max(16, int(light_core.sum() * 0.25))
+    _is_mid_or_dark_bg = (back_lum < 232 or back_sat > 20) and _not_dark_with_halo
+    if _is_mid_or_dark_bg and light_core.sum() > max(24, count * 1.05):
         style = {
             'color': (255, 255, 255),
             'color_source': 'RAW_DOMINANT_LIGHT_CORE',
@@ -80,7 +85,7 @@ def source_text_color(reference, cleaned, box, include_mask=False):
         fill = tuple(int(v) for v in np.median(samples, axis=0))
         # Reject pale fringe averages whose hue matches the colored background itself
         # when pure white core pixels exist (e.g. thin white UI text on pastel blue button).
-        if back_sat >= 20 and light_core.sum() >= max(16, int(count * 0.45)):
+        if _is_mid_or_dark_bg and back_sat >= 35 and light_core.sum() >= max(16, int(count * 0.45), int(dark_core.sum() * 1.3)):
             fill_hsv = cv2.cvtColor(np.uint8([[fill]]), cv2.COLOR_RGB2HSV)[0, 0]
             bg_hue = int(np.median(background_hsv[:, :, 0]))
             dh_bg = min(abs(int(fill_hsv[0]) - bg_hue), 180 - abs(int(fill_hsv[0]) - bg_hue))

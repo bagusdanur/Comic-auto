@@ -787,6 +787,32 @@ def main() -> int:
                 flat = verified_uniform_fill(original, source_regions, surface)
                 flat_backend = 'v5-verified-uniform-fill'
             if flat is not None:
+                _perm_chk, _fill_chk, _ver_chk = flat
+                # Guard: if dark text inside permitted physically touches a continuous black
+                # bubble outline extending outside permitted (e.g. "Haha" drawn across the border),
+                # solid white fill would chop the bubble outline! Route to LaMa instead.
+                _ys_p, _xs_p = np.nonzero(_perm_chk > 0)
+                _touches_border_outline = False
+                if len(_xs_p):
+                    _m = 24
+                    _x0 = max(0, int(_xs_p.min()) - _m)
+                    _y0 = max(0, int(_ys_p.min()) - _m)
+                    _x1 = min(original.shape[1], int(_xs_p.max()) + _m + 1)
+                    _y1 = min(original.shape[0], int(_ys_p.max()) + _m + 1)
+                    _sub_img = original[_y0:_y1, _x0:_x1]
+                    _sub_perm = (_perm_chk[_y0:_y1, _x0:_x1] > 0)
+                    _sub_dark = (_sub_img.min(axis=2) < 130).astype(np.uint8)
+                    _nc, _lbls = cv2.connectedComponents(_sub_dark)
+                    _in_labs = set(np.unique(_lbls[_sub_perm])) - {0}
+                    for _lb in _in_labs:
+                        _comp = (_lbls == _lb)
+                        _out_px = int(np.count_nonzero(_comp & ~_sub_perm))
+                        if _out_px >= 25:
+                            _touches_border_outline = True
+                            break
+                if _touches_border_outline:
+                    flat = None
+            if flat is not None:
                 permitted, fill, verification = flat
                 # Putih hanya untuk hurufnya: tepi persegi footprint pernah
                 # memotong garis awan (kotak clean yang menembus bubble).
@@ -853,52 +879,92 @@ def main() -> int:
             # pack those boxes into bounded requests instead of weakening the
             # sidecar limit or aborting the entire chapter.
             from footprint_masks import source_footprint_batches
+            _gb = group.get('bbox') or {}
+            _gy0 = max(0, int(_gb.get('y', 0)))
+            _gy1 = min(original.shape[0], int(_gb.get('y', 0)) + int(_gb.get('height', 0)))
+            _gx0 = max(0, int(_gb.get('x', 0)))
+            _gx1 = min(original.shape[1], int(_gb.get('x', 0)) + int(_gb.get('width', 0)))
+            _gcrop = original[_gy0:_gy1, _gx0:_gx1]
+            _g_dark_lum = float(np.median(_gcrop)) if _gcrop.size else 255.0
+            _is_dark_bubble_bg = (_g_dark_lum < 95.0)
+            _max_line_h = max((int(r['bbox']['height']) for r in source_regions), default=0)
+            _g_style = str(group.get('style') or '').lower()
+
             if (surface or {}).get('surface_type') not in ('BUBBLE_FLAT', 'BUBBLE_COLORED'):
-                # Teks menempel di atas gambar: kotak OCR penuh akan menghapus
-                # karakter/properti di bawah huruf. Pakai inti glyph saja.
-                glyph_mask = np.zeros(original.shape[:2], np.uint8)
-                for region in source_regions:
-                    piece, _ = artwork_text_mask(original, region['bbox'])
-                    if piece is not None:
-                        glyph_mask = cv2.bitwise_or(glyph_mask, piece)
-                if np.any(glyph_mask):
-                    # Kalau masker tetap menutupi hampir seluruh kotak OCR,
-                    # deteksi tinta gagal memisahkan huruf dari gambar di
-                    # bawahnya. Menghapusnya berarti merusak artwork.
-                    region_area = sum(int(r['bbox']['width']) * int(r['bbox']['height'])
-                                      for r in source_regions) or 1
-                    dense_share = float((glyph_mask > 0).sum()) / region_area
-                    header = group.get('text') or ''
-                    words = header.replace('\n', ' ').split()
-                    alnum = [ch for ch in header if ch.isalnum()]
-                    # Hanya SFX/nama tempat (huruf non-Latin, sangat pendek,
-                    # atau 1-2 kata) yang boleh dibiarkan. Dialog tetap harus
-                    # diterjemahkan walau tintanya menempel di artwork.
-                    # Hanya SFX satu kata (WOW., UGH!, SCRATCH) atau huruf
-                    # non-Latin. Kalimat pendek seperti "THAT'S IT?" atau
-                    # "M-MY ARM?!" tetap dialog dan wajib diterjemahkan.
-                    group_style = str(group.get('style') or '').lower()
-                    sfx_like = group_style == 'sfx' and (
-                        bool(re.search(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]', header))
-                        or (len(words) == 1 and len(alnum) <= 14))
-                    if dense_share > 0.55 and sfx_like:
-                        results.append({"id": group["id"], "status": "PRESERVED",
-                                        "surface_type": surface.get('surface_type'),
-                                        "reason": "ARTWORK_MASK_TOO_DENSE"})
-                        continue
-                    if dense_share > 0.55:
-                        # Dialog di atas gambar: mask inti glyph tidak bisa
-                        # memisahkan huruf dari artwork, jadi mundur ke kotak
-                        # baris OCR supaya teks tetap terhapus & diterjemahkan.
-                        glyph_mask = np.zeros(original.shape[:2], np.uint8)
-                        for batch in source_footprint_batches(original.shape, source_regions):
-                            glyph_mask = cv2.bitwise_or(glyph_mask, batch)
+                # Dark spiky bubbles (glowing/outlined text on dark gradient) & large dramatic
+                # outlined lettering (>=60px tall): sparse glyph masks miss outer halos and cause
+                # un-erased English residue or LaMa barcode stripes! Use full dilated footprints.
+                if _is_dark_bubble_bg or (_max_line_h >= 60 and _g_style != 'sfx'):
+                    _dil = max(9, min(21, round(_max_line_h * 0.15))) | 1
+                    _full = np.zeros(original.shape[:2], np.uint8)
+                    for _b in source_footprint_batches(original.shape, source_regions):
+                        _full = cv2.bitwise_or(_full, _b)
+                    # Inside a dark bubble, also fill vertical gaps between lines & glowing
+                    # pink/white strokes within the dark interior (catches missed middle OCR lines!)
+                    if _is_dark_bubble_bg and _gcrop.size:
+                        _full = cv2.dilate(_full, np.ones((_dil, _dil), np.uint8), iterations=1)
+                        # Check dark interior around group bbox for glowing strokes (brighter than dark bg)
+                        _ex0 = max(0, _gx0 - 30)
+                        _ey0 = max(0, _gy0 - 45)
+                        _ex1 = min(original.shape[1], _gx1 + 30)
+                        _ey1 = min(original.shape[0], _gy1 + 45)
+                        _ecrop = original[_ey0:_ey1, _ex0:_ex1]
+                        _ebg = np.percentile(_ecrop.reshape(-1, 3), 25, axis=0)
+                        _dark_px = (np.linalg.norm(_ecrop.astype(np.float32) - _ebg, axis=2) < 55.0).astype(np.uint8)
+                        # Close holes (letters inside dark bubble) to get dark bubble interior, then erode away white border!
+                        _interior = cv2.morphologyEx(_dark_px, cv2.MORPH_CLOSE, np.ones((35, 35), np.uint8))
+                        _interior = cv2.erode(_interior, np.ones((15, 15), np.uint8), iterations=1)
+                        # Keep only the component overlapping our group center
+                        _nc_i, _lbl_i = cv2.connectedComponents(_interior)
+                        _cx_l = min(max(0, (_gx0 + _gx1) // 2 - _ex0), _interior.shape[1] - 1)
+                        _cy_l = min(max(0, (_gy0 + _gy1) // 2 - _ey0), _interior.shape[0] - 1)
+                        _lab_i = int(_lbl_i[_cy_l, _cx_l])
+                        if _lab_i > 0:
+                            _in_mask = (_lbl_i == _lab_i)
+                            # Any non-background stroke (bright/pink glow) inside the eroded dark bubble interior
+                            _glow = (np.linalg.norm(_ecrop.astype(np.float32) - _ebg, axis=2) > 42.0) & _in_mask
+                            if np.any(_glow):
+                                _glow_u8 = cv2.dilate((_glow.astype(np.uint8) * 255), np.ones((11, 11), np.uint8), iterations=1)
+                                # Clip strictly to eroded dark interior so white spiky bubble outline is untouched!
+                                _glow_u8[~_in_mask] = 0
+                                _full[_ey0:_ey1, _ex0:_ex1] = cv2.bitwise_or(_full[_ey0:_ey1, _ex0:_ex1], _glow_u8)
                     else:
-                        # Inti glyph saja meninggalkan sisa tepi anti-alias; dilasi
-                        # kecil menutupnya tanpa kembali ke kotak OCR penuh.
-                        glyph_mask = cv2.dilate(glyph_mask, np.ones((5, 5), np.uint8), iterations=2)
-                batches = ([glyph_mask] if np.any(glyph_mask)
-                           else source_footprint_batches(original.shape, source_regions))
+                        _full = cv2.dilate(_full, np.ones((_dil, _dil), np.uint8), iterations=1)
+                    batches = [_full] if np.any(_full) else source_footprint_batches(original.shape, source_regions)
+                else:
+                    # Teks menempel di atas gambar: kotak OCR penuh akan menghapus
+                    # karakter/properti di bawah huruf. Pakai inti glyph saja.
+                    glyph_mask = np.zeros(original.shape[:2], np.uint8)
+                    for region in source_regions:
+                        piece, _ = artwork_text_mask(original, region['bbox'])
+                        if piece is not None:
+                            glyph_mask = cv2.bitwise_or(glyph_mask, piece)
+                    if np.any(glyph_mask):
+                        region_area = sum(int(r['bbox']['width']) * int(r['bbox']['height'])
+                                          for r in source_regions) or 1
+                        dense_share = float((glyph_mask > 0).sum()) / region_area
+                        header = group.get('text') or ''
+                        words = header.replace('\n', ' ').split()
+                        alnum = [ch for ch in header if ch.isalnum()]
+                        group_style = str(group.get('style') or '').lower()
+                        sfx_like = group_style == 'sfx' and (
+                            bool(re.search(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]', header))
+                            or (len(words) == 1 and len(alnum) <= 14))
+                        if dense_share > 0.55 and sfx_like:
+                            results.append({"id": group["id"], "status": "PRESERVED",
+                                            "surface_type": surface.get('surface_type'),
+                                            "reason": "ARTWORK_MASK_TOO_DENSE"})
+                            continue
+                        if dense_share > 0.42 or (dense_share < 0.16 and not sfx_like):
+                            # Mask terlalu padat (outline tebal) atau terlalu tipis (gagal deteksi huruf):
+                            # mundur ke kotak baris OCR agar tidak menyisakan huruf Inggris.
+                            glyph_mask = np.zeros(original.shape[:2], np.uint8)
+                            for batch in source_footprint_batches(original.shape, source_regions):
+                                glyph_mask = cv2.bitwise_or(glyph_mask, batch)
+                        else:
+                            glyph_mask = cv2.dilate(glyph_mask, np.ones((5, 5), np.uint8), iterations=2)
+                    batches = ([glyph_mask] if np.any(glyph_mask)
+                               else source_footprint_batches(original.shape, source_regions))
             else:
                 batches = source_footprint_batches(original.shape, source_regions)
             batch_count = 0

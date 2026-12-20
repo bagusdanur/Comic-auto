@@ -292,6 +292,36 @@ def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen
         # Existing hyphens are legitimate line-break opportunities. Preserve
         # every character and retry without shrinking below the readable floor.
         return fit_text_v5(text.replace('-', '- '),font_path,mask,minimum,maximum,stroke,True,anchor_center,alignment)
+    if not _hyphen_fallback:
+        # Narrow vertical webtoon boxes with a single long Indonesian word (e.g. MEMBIARKANNYA.)
+        # would otherwise drop below readable minimum (13px). Soft-split overly wide words (>10 chars)
+        # at a clean vowel/syllable boundary so the entire box stays readable!
+        _min_font = ImageFont.truetype(str(font_path), min(maximum, max(minimum, 18)))
+        _probe = ImageDraw.Draw(Image.new('L', (1, 1)))
+        _changed = False
+        _new_lines = []
+        for _ln in text.splitlines():
+            _out_toks = []
+            for _tok in _ln.split():
+                _tw = _probe.textbbox((0, 0), _tok, font=_min_font, stroke_width=stroke)
+                if len(_tok) >= 10 and (_tw[2] - _tw[0]) > (safe_w - 6):
+                    _mid = len(_tok) // 2
+                    _split_at = _mid
+                    for _off in range(0, max(2, len(_tok) // 4)):
+                        for _cand in (_mid - _off, _mid + _off):
+                            if 3 <= _cand <= len(_tok) - 3 and _tok[_cand - 1].lower() in 'aeiou':
+                                _split_at = _cand
+                                break
+                        else:
+                            continue
+                        break
+                    _out_toks.append(_tok[:_split_at] + '- ' + _tok[_split_at:])
+                    _changed = True
+                else:
+                    _out_toks.append(_tok)
+            _new_lines.append(' '.join(_out_toks))
+        if _changed:
+            return fit_text_v5('\n'.join(_new_lines), font_path, mask, minimum, maximum, stroke, True, anchor_center, alignment)
     return None
 
 
@@ -925,6 +955,11 @@ def render_page(args):
         bg_med_rgb = np.median(raw_crop.reshape(-1, 3), axis=0) if raw_crop.size else np.array([255.0, 255.0, 255.0])
         bg_med_lum = float(bg_med_rgb.mean())
         bg_var = float(np.var(raw_crop.mean(axis=2))) if raw_crop.size else 0.0
+        if raw_crop.size and bg_med_lum < 78 and float(np.mean(color)) < 215:
+            color = (255, 255, 255)
+            style['color'] = color
+            style['color_source'] = 'DARK_BUBBLE_CONTRAST_WHITE'
+            style['color_correction_reason'] = 'READABLE_WHITE_ON_DARK_BUBBLE'
         if raw_crop.size and bg_med_lum>190 and style.get('color_source')=='RAW_GLYPH_COLOR' and np.mean(color)>170:
             style['sampled_color']=style.get('sampled_color',color)
             factor=170/max(1,float(np.mean(color)))

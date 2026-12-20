@@ -62,6 +62,37 @@ def _keep_seed_component(mask, x, y, w, h, a, b):
     return mask
 
 
+def _covers_raw_box(bounds, submask, box, min_frac=0.80):
+    x1, y1, x2, y2 = bounds
+    rx1 = max(0, int(box["x"]) - x1)
+    ry1 = max(0, int(box["y"]) - y1)
+    rx2 = min(submask.shape[1], int(box["x"] + box["width"]) - x1)
+    ry2 = min(submask.shape[0], int(box["y"] + box["height"]) - y1)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return False
+    raw_area = max(1, int(box["width"]) * int(box["height"]))
+    covered = int((submask[ry1:ry2, rx1:rx2] > 0).sum())
+    if (covered / raw_area) < min_frac:
+        return False
+    # Also reject partial gradient floods whose mask centroid drifts far off RAW text center
+    # while barely covering one side of the RAW box (e.g. ornate gradient frames)
+    ys, xs = np.nonzero(submask > 0)
+    if len(xs):
+        mcx = x1 + float(xs.mean())
+        mcy = y1 + float(ys.mean())
+        rcx = float(box["x"]) + float(box["width"]) / 2.0
+        rcy = float(box["y"]) + float(box["height"]) / 2.0
+        if abs(mcx - rcx) > max(45.0, float(box["width"]) * 0.35) or abs(mcy - rcy) > max(45.0, float(box["height"]) * 0.45):
+            # Only allow large shift if mask genuinely surrounds RAW cleanly on all 4 sides
+            pad_top = int(box["y"]) - y1
+            pad_bot = y2 - int(box["y"] + box["height"])
+            pad_left = int(box["x"]) - x1
+            pad_right = x2 - int(box["x"] + box["width"])
+            if min(pad_top, pad_bot, pad_left, pad_right) < 8:
+                return False
+    return True
+
+
 def enclosed_bubble_mask(reference, box, others):
     x, y, w, h = (int(box[k]) for k in ('x', 'y', 'width', 'height'))
     ph, pw = reference.shape[:2]
@@ -113,7 +144,9 @@ def enclosed_bubble_mask(reference, box, others):
             yy, xx = np.where(mask)
             if len(xx):
                 l, t, r, bt = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
-                return (a + l, b + t, a + r, b + bt), mask[t:bt, l:r]
+                _cand = ((a + l, b + t, a + r, b + bt), mask[t:bt, l:r])
+                if _covers_raw_box(_cand[0], _cand[1], box):
+                    return _cand
 
         # 2) Enclosed DARK bubble (e.g. black spiky shout bubbles with white text)
         box_crop = crop[max(0, y - b):min(d - b, y + h - b), max(0, x - a):min(c - a, x + w - a)]
@@ -150,7 +183,9 @@ def enclosed_bubble_mask(reference, box, others):
                 yy, xx = np.where(mask)
                 if len(xx):
                     l, t, r, bt = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
-                    return (a + l, b + t, a + r, b + bt), mask[t:bt, l:r]
+                    _cand = ((a + l, b + t, a + r, b + bt), mask[t:bt, l:r])
+                    if _covers_raw_box(_cand[0], _cand[1], box):
+                        return _cand
 
         if not clipped_candidate:
             break
