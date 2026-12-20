@@ -757,6 +757,13 @@ def main() -> int:
             })
             continue
         surface = surface_by_id.get(group["id"])
+        vrole = str(group.get("visual_role") or "").strip().lower()
+        if vrole in ("skip_logo", "skip_noise"):
+            results.append({
+                "id": group["id"], "status": "PRESERVED",
+                "reason": "VISION_SKIP_LOGO" if vrole == "skip_logo" else "VISION_SKIP_NOISE",
+            })
+            continue
         from title_logo_guard import is_decorative_title_logo
         if is_decorative_title_logo(original, group["bbox"], surface):
             results.append({
@@ -853,7 +860,14 @@ def main() -> int:
             # pack those boxes into bounded requests instead of weakening the
             # sidecar limit or aborting the entire chapter.
             from footprint_masks import source_footprint_batches
-            if (surface or {}).get('surface_type') not in ('BUBBLE_FLAT', 'BUBBLE_COLORED'):
+            _vrole = str(group.get('visual_role') or '').strip().lower()
+            _max_line_h = max((int(r['bbox']['height']) for r in source_regions), default=0)
+            _use_full_footprint = (
+                (surface or {}).get('surface_type') in ('BUBBLE_FLAT', 'BUBBLE_COLORED')
+                or _vrole == 'system_panel'
+                or (_max_line_h >= 110 and _vrole in ('shout', 'narration', 'dialogue'))
+            )
+            if not _use_full_footprint:
                 # Teks menempel di atas gambar: kotak OCR penuh akan menghapus
                 # karakter/properti di bawah huruf. Pakai inti glyph saja.
                 glyph_mask = np.zeros(original.shape[:2], np.uint8)
@@ -1290,6 +1304,9 @@ def main() -> int:
         # Letter-less lines are exempt only when they sit on a bubble whose
         # text is already being erased -- see tied_to_erased.
         if len(re.sub(r"[^a-z]", "", text, flags=re.I)) < 3:
+            if re.search(r"\d[\d,.:%]+", text):
+                # Preserve standalone numeric HUD counters/timers (e.g. '17,042 ↓', '5:00')
+                continue
             if not tied_to_erased(region, grouped_region_ids, by_id):
                 continue
         if not is_noise(text):

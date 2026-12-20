@@ -20,6 +20,7 @@ from source_typography import source_typography,select_font,italic_run_reconcili
 from enclosed_bubble import enclosed_bubble_mask
 from outside_comment import comment_candidates
 from title_logo_guard import is_decorative_title_logo
+from container_consistency import enforce_container_consistency
 
 
 @lru_cache(maxsize=512)
@@ -187,7 +188,7 @@ def fit_text_v5(text, font_path, mask, minimum=22, maximum=36, stroke=0, _hyphen
     safe_w = float(safe_xs.max() - safe_xs.min() + 1)
     safe_h = float(safe_ys.max() - safe_ys.min() + 1)
     bubble_aspect = safe_w / max(1.0, safe_h)
-    dist_map = cv2.distanceTransform(safe.astype(np.uint8), cv2.DIST_L2, 5)
+    dist_map = cv2.distanceTransform(cv2.copyMakeBorder(safe.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2, 5)[1:-1, 1:-1]
     center_x,center_y=anchor_center or (width/2,height/2)
     center_x=min(max(float(center_x),0),width)
     center_y=min(max(float(center_y),0),height)
@@ -819,6 +820,7 @@ def render_page(args):
         entry['surface_type']=(surfaces.get(g['id'],{}) or {}).get('surface_type')
         page_typography[g['id']]=entry
     italic_run_reconciliation(list(page_typography.values()))
+    container_directives = enforce_container_consistency(groups, surfaces, page_styles, cleaned_reference)
     results=[]
     for group in groups:
         surface=surfaces.get(group['id'],{})
@@ -833,6 +835,8 @@ def render_page(args):
         def _plain(value):
             return ''.join(ch for ch in str(value).casefold() if ch.isalnum())
         same_text = _plain(group['text']) == _plain(group['translation'])
+        directive = container_directives.get(group['id']) or {}
+        vision_skip_reason = directive.get('skip_reason')
         is_title_logo = is_decorative_title_logo(reference, b, surface)
         src_stripped = str(group.get('text') or '').strip()
         is_artwork_noise = (
@@ -842,7 +846,7 @@ def render_page(args):
             and src_stripped.islower()
             and min(int(b.get('width', 0)), int(b.get('height', 0))) >= 90
         )
-        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text or is_title_logo or is_artwork_noise:
+        if cleaned.get('status')=='PRESERVED' or surface.get('source_credit') or same_text or is_title_logo or is_artwork_noise or vision_skip_reason:
             x,y,w,h=(int(b[k]) for k in ('x','y','width','height'))
             restore_source_group(output,reference,group,promo_regions,[g['bbox'] for g in groups if g['id']!=group['id']])
             results.append({'id':group['id'],'bbox':b,'status':'PRESERVED','reason':
@@ -868,6 +872,17 @@ def render_page(args):
         enclosed_hit = enclosed_bubble_mask(reference, anchor, other_boxes)
         if enclosed_hit is None:
             enclosed_hit = enclosed_bubble_mask(cleaned_reference, anchor, other_boxes)
+        if enclosed_hit is not None:
+            _eb, _em = enclosed_hit
+            _ex1, _ey1, _ex2, _ey2 = _eb
+            _rx1 = max(0, int(anchor['x']) - _ex1)
+            _ry1 = max(0, int(anchor['y']) - _ey1)
+            _rx2 = min(_em.shape[1], int(anchor['x'] + anchor['width']) - _ex1)
+            _ry2 = min(_em.shape[0], int(anchor['y'] + anchor['height']) - _ey1)
+            _raw_area = max(1, int(anchor['width']) * int(anchor['height']))
+            _covered = int((_em[_ry1:_ry2, _rx1:_rx2] > 0).sum()) if (_rx2 > _rx1 and _ry2 > _ry1) else 0
+            if (_covered / _raw_area) < 0.80:
+                enclosed_hit = None
         mask_is_enclosed = enclosed_hit is not None
         if enclosed_hit is not None:
             bounds, mask = enclosed_hit
@@ -883,12 +898,22 @@ def render_page(args):
         flat=surface.get('surface_type')=='BUBBLE_FLAT'
         typography=dict(page_typography.get(group["id"]) or source_typography(reference,cleaned_reference,b,group.get('style','dialogue')))
         profile_info = classify_comic_font_profile(group, surface, typography, reference, cleaned_reference, has_enclosed_bubble=mask_is_enclosed)
+        if directive.get('font_variant'):
+            profile_info = {
+                **profile_info,
+                'font_variant': directive['font_variant'],
+                'case_mode': directive.get('case_mode', profile_info.get('case_mode', 'upper')),
+                'alignment': directive.get('alignment', profile_info.get('alignment', 'center')),
+                'profile': directive.get('profile', profile_info.get('profile', 'dialogue')),
+                'style_source': f"VISION_LOCK:{directive.get('visual_role')}",
+            }
         profile_kind = profile_info['profile']
         typography = {
             **typography,
             'font_variant': profile_info['font_variant'],
             'style_source': profile_info['style_source'],
             'font_profile': profile_kind,
+            'container_id': directive.get('container_id', ''),
         }
         selected_font=select_font(args,typography)
 
@@ -905,8 +930,8 @@ def render_page(args):
         measured_pt = round(raw_cap_h / cap_ratio)
         if profile_kind == 'tl_note':
             preferred = min(20, max(13, measured_pt))
-        elif profile_kind == 'ui':
-            preferred = min(34, max(15, measured_pt))
+        elif profile_kind in ('ui', 'phone_ui', 'system_panel'):
+            preferred = min(34, max(16, measured_pt))
         elif profile_kind == 'handwritten':
             preferred = min(38, max(24, round(measured_pt * 1.12)))
         elif profile_kind in ('narration_heavy', 'shout_dark'):
@@ -930,7 +955,12 @@ def render_page(args):
             style['color_correction_reason']='PASTEL_CONTRAST_ON_LIGHT_SURFACE'
 
         surface_kind = surface.get('surface_type') or 'BUBBLE_FLAT'
-        if style.get('color_source') not in ('RAW_DOMINANT_LIGHT_CORE', 'RAW_GLYPH_NEUTRAL_GRAY'):
+        if directive.get('forced_color') is not None:
+            color = tuple(int(v) for v in directive['forced_color'])
+            style['color'] = color
+            style['color_source'] = 'CONTAINER_VISION_LOCK'
+            style['color_confidence'] = 1.0
+        elif style.get('color_source') not in ('RAW_DOMINANT_LIGHT_CORE', 'RAW_GLYPH_NEUTRAL_GRAY'):
             glyph_style = raw_glyph_style(reference, members,
                                           strict=(surface_kind == 'ARTWORK_TEXT'))
             if glyph_style:
@@ -948,9 +978,12 @@ def render_page(args):
         color_contrast_lum = abs(float(np.mean(color)) - bg_med_lum)
         color_contrast_rgb = float(np.linalg.norm(np.array(color, float) - bg_med_rgb))
         is_clean_flat_bg = (bg_var < 650.0) and (
-            flat or surface_kind in ('BUBBLE_COLORED', 'CHAT_UI') or profile_kind in ('ui', 'tl_note', 'narration_heavy', 'shout_dark')
+            flat or surface_kind in ('BUBBLE_COLORED', 'CHAT_UI') or profile_kind in ('ui', 'phone_ui', 'system_panel', 'tl_note', 'narration_heavy', 'shout_dark')
         )
-        if style.get('outline_source')=='RAW_GLYPH_RING':
+        if profile_kind == 'system_panel' and float(np.mean(color)) > 180.0 and bg_med_lum >= 65.0:
+            stroke = max(2, min(3, round(preferred * 0.10)))
+            style['outline_color'] = (0, 0, 0)
+        elif style.get('outline_source')=='RAW_GLYPH_RING':
             stroke=max(1,min(4 if sum(style.get('outline_color',(0,0,0)))>600 else 2,round(preferred*style['outline_width_ratio'])))
         elif is_clean_flat_bg and (color_contrast_lum >= 40.0 or color_contrast_rgb >= 52.0):
             stroke = 0
@@ -1006,7 +1039,7 @@ def render_page(args):
                 if bg_med_lum >= 140.0:
                     mask = _apply_panel_border_barrier(cleaned_reference, bounds, mask, (raw_cx, raw_cy))
                     page_safe_mask = mask
-                _d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+                _d = cv2.distanceTransform(cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2, 5)[1:-1, 1:-1]
                 _dmax = float(_d.max())
                 if _dmax > 0:
                     _py, _px = np.nonzero(_d >= _dmax * 0.88)
@@ -1026,7 +1059,7 @@ def render_page(args):
         # warna tetap mengikuti warna teks sumber.
         # Hanya panel ponsel yang benar-benar kotak yang dianggap chat. Balon
         # gelap/oval sering salah dilabeli CHAT_UI dan berakhir kecil + sans.
-        chat_like = (not mask_is_enclosed and profile_kind != 'shout_dark') and (
+        chat_like = (not mask_is_enclosed and profile_kind not in ('shout_dark', 'system_panel', 'phone_ui', 'tl_note')) and (
             (surface.get('surface_type') == 'CHAT_UI'
                      and _shape_score(surface.get('safe_polygon') or []) >= .90
                      and float((surface.get('stats') or {}).get('gray_variance') or 1e9) <= 1500
@@ -1095,7 +1128,7 @@ def render_page(args):
                 style['fill_mode'] = 'solid'
             typography = {**typography, 'font_variant': 'regular',
                           'style_source': 'CHAT_UI_SANS', 'style_confidence': 1.0}
-        min_pt = min(preferred, 13 if profile_kind in ('tl_note', 'ui') else max(18, min(22, args.min_font_size)))
+        min_pt = min(preferred, 13 if profile_kind in ('tl_note', 'ui', 'phone_ui', 'system_panel') else max(18, min(22, args.min_font_size)))
         fitted=fit_text_v5(comic_text,selected_font,mask,min_pt,preferred,stroke,anchor_center=anchor_center,alignment=alignment)
         regular_font=args.font_dialogue or args.font
         if not fitted and min_pt > 14:
@@ -1222,7 +1255,9 @@ def render_page(args):
             fill_rgb=np.median(local.reshape(-1,3),axis=0)
             fill_luminance=float(np.mean(fill_rgb))
             saturated=float(fill_rgb.max()-fill_rgb.min()) >= 45
-            if text_luminance > 170 and saturated and fill_luminance < 150:
+            if profile_kind == 'system_panel' and text_luminance > 180:
+                outline_color=(0,0,0)
+            elif text_luminance > 170 and saturated and fill_luminance < 150:
                 outline_color=tuple(int(round(v)) for v in fill_rgb)
             elif abs(text_luminance-float(np.mean(outline_color))) < 90:
                 outline_color=(0,0,0) if text_luminance > 128 else (255,255,255)

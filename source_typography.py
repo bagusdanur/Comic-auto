@@ -288,6 +288,7 @@ def select_font(args, typography):
         'sfx_impact': 'assets/fonts/pro/Bangers-Regular.ttf',
         'sfx_casual': 'assets/fonts/pro/ComicNeue-BoldItalic.ttf',
         'ui_regular': 'assets/fonts/pro/Barlow-Medium.ttf',
+        'ui_medium': 'assets/fonts/pro/Barlow-Medium.ttf',
         'ui_bold': 'assets/fonts/pro/Barlow-Bold.ttf',
     }
     selected = mapping.get(variant) or regular
